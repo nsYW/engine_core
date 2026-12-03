@@ -1,0 +1,423 @@
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <intrin.h>
+#include "os_tune.h"
+#include "cpu_features.h"
+#include "hook_util.h"
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+namespace eu4_ostune {
+
+namespace {
+
+CpuTopologyInfo g_topo{};
+bool            g_inited = false;
+std::vector<ULONG> g_perf_sets;
+std::vector<ULONG> g_bg_sets;
+uint64_t        g_perf_affinity_mask = 0;
+bool            g_perf_spans_multi_group = false;
+
+uintptr_t       g_apprun_patch_addr = 0;
+bool            g_apprun_patched = false;
+
+uint32_t PopCount64Portable(uint64_t v) {
+    uint32_t c = 0;
+    while (v != 0) {
+        v &= (v - 1ULL);
+        ++c;
+    }
+    return c;
+}
+
+using FnGetSystemCpuSetInformation = BOOL(WINAPI*)(PSYSTEM_CPU_SET_INFORMATION, ULONG, PULONG, HANDLE, ULONG);
+using FnSetThreadSelectedCpuSets   = BOOL(WINAPI*)(HANDLE, const ULONG*, ULONG);
+
+FnGetSystemCpuSetInformation g_pGetCpuSets = nullptr;
+FnSetThreadSelectedCpuSets   g_pSetThreadCpuSets = nullptr;
+
+bool DisableEcoQos() {
+    struct PowerThrottlingStateLocal {
+        ULONG Version;
+        ULONG ControlMask;
+        ULONG StateMask;
+    };
+    using FnSetProcessInformation = BOOL(WINAPI*)(HANDLE, PROCESS_INFORMATION_CLASS, LPVOID, DWORD);
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    if (!k32) return false;
+    auto fn = reinterpret_cast<FnSetProcessInformation>(GetProcAddress(k32, "SetProcessInformation"));
+    if (!fn) return false;
+
+    PowerThrottlingStateLocal pts{};
+    pts.Version     = 1;
+    pts.ControlMask = 0x1;
+    pts.StateMask   = 0x0;
+    return fn(GetCurrentProcess(), static_cast<PROCESS_INFORMATION_CLASS>(4), &pts, sizeof(pts)) != FALSE;
+}
+
+struct L3GroupMask {
+    WORD      group = 0;
+    KAFFINITY mask  = 0;
+    uint32_t  size_kb = 0;
+};
+
+void DetectL3Caches(std::vector<L3GroupMask>& out_l3) {
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationCache, nullptr, &len);
+    if (len == 0) return;
+    std::vector<uint8_t> buf(len);
+    if (!GetLogicalProcessorInformationEx(RelationCache,
+            reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()), &len)) {
+        return;
+    }
+    DWORD off = 0;
+    while (off + sizeof(DWORD) * 2 <= len) {
+        auto* info = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data() + off);
+        if (info->Size == 0 || info->Size > len - off) break;
+        if (info->Relationship == RelationCache && info->Cache.Level == 3) {
+            uint32_t sz_kb = static_cast<uint32_t>(info->Cache.CacheSize / 1024u);
+            WORD gcnt = info->Cache.GroupCount;
+            if (gcnt > 1) {
+                size_t hdr_sz = offsetof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Cache) + offsetof(CACHE_RELATIONSHIP, GroupMasks);
+                for (WORD gi = 0; gi < gcnt && hdr_sz + static_cast<size_t>(gi + 1) * sizeof(GROUP_AFFINITY) <= info->Size; ++gi) {
+                    L3GroupMask m{};
+                    m.group   = info->Cache.GroupMasks[gi].Group;
+                    m.mask    = info->Cache.GroupMasks[gi].Mask;
+                    m.size_kb = sz_kb;
+                    out_l3.push_back(m);
+                }
+            } else {
+                L3GroupMask m{};
+                m.group   = info->Cache.GroupMask.Group;
+                m.mask    = info->Cache.GroupMask.Mask;
+                m.size_kb = sz_kb;
+                out_l3.push_back(m);
+            }
+        }
+        off += info->Size;
+    }
+}
+
+uint32_t LookupL3Kb(const std::vector<L3GroupMask>& l3s, WORD group, BYTE lp_idx) {
+    KAFFINITY bit = (lp_idx < 64) ? (static_cast<KAFFINITY>(1ULL) << lp_idx) : 0;
+    for (const auto& m : l3s) {
+        if (m.group == group && (m.mask & bit) != 0) {
+            return m.size_kb;
+        }
+    }
+    return 0;
+}
+
+bool TryEnableLargePagePrivilege(size_t& out_min_bytes) {
+    out_min_bytes = GetLargePageMinimum();
+    if (out_min_bytes == 0) return false;
+
+    HANDLE hTok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &hTok)) {
+        return false;
+    }
+    TOKEN_PRIVILEGES tp{};
+    bool ok = false;
+    if (LookupPrivilegeValueW(nullptr, L"SeLockMemoryPrivilege", &tp.Privileges[0].Luid)) {
+        tp.PrivilegeCount = 1;
+        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        SetLastError(ERROR_SUCCESS);
+        if (AdjustTokenPrivileges(hTok, FALSE, &tp, sizeof(tp), nullptr, nullptr) &&
+            GetLastError() == ERROR_SUCCESS) {
+            ok = true;
+        }
+    }
+    CloseHandle(hTok);
+    return ok;
+}
+
+void DetectCpuPlatformQuirks(CpuTopologyInfo& topo) {
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (ntdll && GetProcAddress(ntdll, "wine_get_version") != nullptr) {
+        topo.is_wine_proton = true;
+    }
+    char deck_env[16] = {};
+    if (GetEnvironmentVariableA("SteamDeck", deck_env, sizeof(deck_env)) > 0 && deck_env[0] == '1') {
+        topo.is_steam_deck = true;
+    }
+
+    int regs[4]{};
+    __cpuidex(regs, 0, 0);
+    int max_leaf = regs[0];
+    char vendor[13]{};
+    std::memcpy(vendor + 0, &regs[1], 4);
+    std::memcpy(vendor + 4, &regs[3], 4);
+    std::memcpy(vendor + 8, &regs[2], 4);
+    bool is_amd = (std::strcmp(vendor, "AuthenticAMD") == 0);
+
+    uint32_t family = 0;
+    if (max_leaf >= 1) {
+        __cpuidex(regs, 1, 0);
+        uint32_t base_fam = (static_cast<uint32_t>(regs[0]) >> 8) & 0xFu;
+        uint32_t ext_fam  = (static_cast<uint32_t>(regs[0]) >> 20) & 0xFFu;
+        family = (base_fam == 0xFu) ? (base_fam + ext_fam) : base_fam;
+    }
+    bool has_bmi2 = false;
+    if (max_leaf >= 7) {
+        __cpuidex(regs, 7, 0);
+        has_bmi2 = (regs[1] & (1 << 8)) != 0;
+    }
+    topo.has_fast_pdep = has_bmi2 && !(is_amd && family < 0x19u);
+}
+
+}
+
+void InitOsTune() {
+    if (g_inited) return;
+    g_inited = true;
+
+    // Baseline Win7/Win8.1/Wine safe CPU count before Win10+ CpuSets probe.
+    g_topo.logical_cpus = eu4_cpu::GetCpuFeatures().logical_cpus;
+
+    g_topo.eco_qos_disabled = DisableEcoQos();
+    DetectCpuPlatformQuirks(g_topo);
+    // Defer SeLockMemoryPrivilege lookup out of DllMain to avoid Loader-Lock sechost/RPC stalls.
+    g_topo.large_page_min = GetLargePageMinimum();
+
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    if (k32) {
+        g_pGetCpuSets       = reinterpret_cast<FnGetSystemCpuSetInformation>(GetProcAddress(k32, "GetSystemCpuSetInformation"));
+        g_pSetThreadCpuSets = reinterpret_cast<FnSetThreadSelectedCpuSets>(GetProcAddress(k32, "SetThreadSelectedCpuSets"));
+    }
+
+    std::vector<L3GroupMask> l3_groups;
+    DetectL3Caches(l3_groups);
+    uint32_t max_l3 = 0, min_l3 = 0xFFFFFFFFu;
+    for (const auto& m : l3_groups) {
+        if (m.size_kb > max_l3) max_l3 = m.size_kb;
+        if (m.size_kb > 0 && m.size_kb < min_l3) min_l3 = m.size_kb;
+    }
+    if (min_l3 == 0xFFFFFFFFu) min_l3 = max_l3;
+    g_topo.max_l3_kb = max_l3;
+    g_topo.min_l3_kb = min_l3;
+    g_topo.is_asymmetric_l3 = (max_l3 > 0 && min_l3 > 0 && max_l3 >= min_l3 + (min_l3 / 2u));
+
+    if (g_pGetCpuSets) {
+        ULONG req = 0;
+        g_pGetCpuSets(nullptr, 0, &req, GetCurrentProcess(), 0);
+        if (req > 0) {
+            std::vector<uint8_t> buf(req);
+            if (g_pGetCpuSets(reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(buf.data()), req, &req, GetCurrentProcess(), 0)) {
+                struct CpuRow { ULONG id; WORD group; BYTE lp; BYTE eff; uint32_t l3_kb; };
+                std::vector<CpuRow> rows;
+                BYTE max_eff = 0, min_eff = 255;
+
+                ULONG off = 0;
+                while (off + sizeof(DWORD) * 2 <= req) {
+                    auto* cs = reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(buf.data() + off);
+                    if (cs->Size == 0 || cs->Size > req - off) break;
+                    if (cs->Type == CpuSetInformation) {
+                        CpuRow r{};
+                        r.id    = cs->CpuSet.Id;
+                        r.group = cs->CpuSet.Group;
+                        r.lp    = cs->CpuSet.LogicalProcessorIndex;
+                        r.eff   = cs->CpuSet.EfficiencyClass;
+                        r.l3_kb = LookupL3Kb(l3_groups, r.group, r.lp);
+                        if (r.eff > max_eff) max_eff = r.eff;
+                        if (r.eff < min_eff) min_eff = r.eff;
+                        rows.push_back(r);
+                    }
+                    off += cs->Size;
+                }
+
+                if (!rows.empty()) {
+                    g_topo.logical_cpus = static_cast<uint32_t>(rows.size());
+                }
+                g_topo.is_hybrid_p_e = (max_eff > min_eff);
+                for (const auto& r : rows) {
+                    if (max_l3 > 0 && r.l3_kb == 0) {
+                        g_topo.has_soc_lpe = true;
+                        break;
+                    }
+                }
+
+                if (IsAsymmetricTopology()) {
+                    uint64_t perf_mask = 0;
+                    for (const auto& r : rows) {
+                        bool is_perf = true;
+                        if (g_topo.is_asymmetric_l3 && r.l3_kb != max_l3) is_perf = false;
+                        if (g_topo.is_hybrid_p_e && r.eff != max_eff)     is_perf = false;
+                        if (g_topo.has_soc_lpe && r.l3_kb == 0)           is_perf = false;
+                        if (is_perf) {
+                            g_perf_sets.push_back(r.id);
+                            if (r.group == 0 && r.lp < 64) {
+                                perf_mask |= (1ULL << r.lp);
+                            } else {
+                                g_perf_spans_multi_group = true;
+                            }
+                        } else {
+                            g_bg_sets.push_back(r.id);
+                        }
+                    }
+                    if (!g_perf_spans_multi_group) {
+                        DWORD_PTR proc_mask = 0, sys_mask = 0;
+                        if (GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask) && proc_mask != 0) {
+                            perf_mask &= static_cast<uint64_t>(proc_mask);
+                        }
+                        g_perf_affinity_mask = perf_mask;
+                    } else {
+                        g_perf_affinity_mask = 0;
+                    }
+                }
+                g_topo.perf_cpu_set_count = static_cast<uint32_t>(g_perf_sets.size());
+                g_topo.bg_cpu_set_count   = static_cast<uint32_t>(g_bg_sets.size());
+            }
+        }
+    }
+
+    _snprintf_s(g_topo.summary, sizeof(g_topo.summary), _TRUNCATE,
+                "CPUs=%u, L3=%u/%u KB, X3D=%d, HybridPE=%d, LPE=%d, Perf=%u, Bg=%u, PerfMask=0x%llX, FastPDEP=%d, LP2M=%d, Proton=%d, Deck=%d, EcoQoS_Off=%d",
+                g_topo.logical_cpus, g_topo.min_l3_kb, g_topo.max_l3_kb,
+                g_topo.is_asymmetric_l3 ? 1 : 0, g_topo.is_hybrid_p_e ? 1 : 0,
+                g_topo.has_soc_lpe ? 1 : 0,
+                g_topo.perf_cpu_set_count, g_topo.bg_cpu_set_count,
+                static_cast<unsigned long long>(g_perf_affinity_mask),
+                g_topo.has_fast_pdep ? 1 : 0,
+                g_topo.large_pages_ready ? 1 : 0,
+                g_topo.is_wine_proton ? 1 : 0,
+                g_topo.is_steam_deck ? 1 : 0,
+                g_topo.eco_qos_disabled ? 1 : 0);
+}
+
+static std::atomic<int> g_lp_probe_state{0};
+
+bool EnsureLargePagesPrivilege() {
+    int st = g_lp_probe_state.load(std::memory_order_acquire);
+    if (st == 2) return g_topo.large_pages_ready && g_topo.large_page_min > 0;
+    int expected = 0;
+    if (g_lp_probe_state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+        if (!g_topo.is_wine_proton) {
+            size_t lp_min = 0;
+            g_topo.large_pages_ready = TryEnableLargePagePrivilege(lp_min);
+            g_topo.large_page_min = lp_min;
+        }
+        g_lp_probe_state.store(2, std::memory_order_release);
+    } else {
+        while (g_lp_probe_state.load(std::memory_order_acquire) != 2) {
+            YieldProcessor();
+        }
+    }
+    return g_topo.large_pages_ready && g_topo.large_page_min > 0;
+}
+
+bool CanUseLargePages() {
+    return EnsureLargePagesPrivilege();
+}
+
+size_t GetLargePageMinBytes() {
+    return g_topo.large_page_min;
+}
+
+bool PatchAppRunAffinityCall(uintptr_t host_base, uintptr_t call_site_rva) {
+    if (g_apprun_patched) return true;
+    if (host_base == 0 || call_site_rva == 0) return false;
+
+    const uintptr_t target_addr = host_base + call_site_rva;
+    unsigned char cur[6]{};
+    if (!perf_hook::SafeReadBytes(target_addr, cur, 6) || cur[0] != 0xFF || cur[1] != 0x15) {
+        return false;
+    }
+
+    static constexpr unsigned char kNop6[6] = { 0x90, 0x90, 0x90, 0x90, 0x90, 0x90 };
+    if (!perf_hook::InstallCodeBytesPatch("AppRun_SetThreadAffinityMask_NOP", target_addr, cur, kNop6, 6)) {
+        return false;
+    }
+
+    g_apprun_patch_addr = target_addr;
+    g_apprun_patched = true;
+    return true;
+}
+
+void RestoreAppRunAffinityCall() {
+    if (!g_apprun_patched || g_apprun_patch_addr == 0) return;
+
+    perf_hook::UninstallPatchByTarget(g_apprun_patch_addr);
+    g_apprun_patched = false;
+    g_apprun_patch_addr = 0;
+}
+
+bool IsAppRunAffinityPatched() {
+    return g_apprun_patched;
+}
+
+void SteerSimThreadToPerfCores(bool hard_pin_perf) {
+    HANDLE cur_thr = GetCurrentThread();
+    DWORD_PTR proc_mask = 0, sys_mask = 0;
+    if (GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask) && proc_mask != 0) {
+        SetThreadAffinityMask(cur_thr, proc_mask);
+
+        if (!g_perf_spans_multi_group && hard_pin_perf && g_perf_affinity_mask != 0 && IsAsymmetricTopology()) {
+            DWORD_PTR target_mask = static_cast<DWORD_PTR>(g_perf_affinity_mask) & proc_mask;
+            if (target_mask != 0) {
+                SetThreadAffinityMask(cur_thr, target_mask);
+            }
+        }
+    } else {
+        GROUP_AFFINITY ga{};
+        if (GetThreadGroupAffinity(cur_thr, &ga)) {
+            DWORD grp_cpus = GetActiveProcessorCount(ga.Group);
+            if (grp_cpus > 0) {
+                KAFFINITY full_mask = (grp_cpus >= 64u)
+                    ? ~static_cast<KAFFINITY>(0)
+                    : ((static_cast<KAFFINITY>(1) << grp_cpus) - 1u);
+                if (full_mask != 0 && ga.Mask != full_mask) {
+                    ga.Mask = full_mask;
+                    SetThreadGroupAffinity(cur_thr, &ga, nullptr);
+                }
+            }
+        }
+    }
+
+    if (g_pSetThreadCpuSets && !g_perf_sets.empty()) {
+        g_pSetThreadCpuSets(cur_thr, g_perf_sets.data(), static_cast<ULONG>(g_perf_sets.size()));
+    }
+}
+
+void SteerBackgroundThreadToEfficiencyCores() {
+    if (!g_pSetThreadCpuSets || g_bg_sets.empty()) return;
+    g_pSetThreadCpuSets(GetCurrentThread(), g_bg_sets.data(), static_cast<ULONG>(g_bg_sets.size()));
+}
+
+uint64_t GetPerfAffinityMask() {
+    return g_perf_affinity_mask;
+}
+
+uint32_t GetRecommendedParForWorkers() {
+    uint32_t active_cpus = 0;
+    if (IsAsymmetricTopology() && g_topo.perf_cpu_set_count > 0) {
+        active_cpus = g_topo.perf_cpu_set_count;
+        if (!g_perf_spans_multi_group && g_perf_affinity_mask != 0) {
+            uint32_t mask_bits = PopCount64Portable(g_perf_affinity_mask);
+            if (mask_bits > 0 && mask_bits < active_cpus) {
+                active_cpus = mask_bits;
+            }
+        }
+    } else {
+        active_cpus = (g_topo.logical_cpus > 0) ? g_topo.logical_cpus : eu4_cpu::GetCpuFeatures().logical_cpus;
+        DWORD_PTR proc_mask = 0, sys_mask = 0;
+        if (active_cpus <= 64u &&
+            GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask) && proc_mask != 0) {
+            uint32_t mask_bits = PopCount64Portable(static_cast<uint64_t>(proc_mask));
+            if (mask_bits > 0 && mask_bits < active_cpus) {
+                active_cpus = mask_bits;
+            }
+        }
+    }
+
+    uint32_t total_threads = std::clamp(active_cpus, 1u, 12u);
+    return (total_threads > 1u) ? (total_threads - 1u) : 0u;
+}
+
+const CpuTopologyInfo& GetTopologyInfo() {
+    return g_topo;
+}
+
+}
