@@ -52,7 +52,7 @@ DWORD_PTR WINAPI DetourSetThreadAffinityMask(HANDLE hThread, DWORD_PTR dwThreadA
 
 } // namespace
 
-PoolSizingPlan ComputeRecommendedPoolSplit(const eu4_ostune::CpuTopologyInfo& topo) noexcept {
+PoolSizingPlan ComputeRecommendedPoolSplit(const eng::os::CpuTopologyInfo& topo) noexcept {
     PoolSizingPlan plan{};
     if (topo.is_steam_deck) {
         // Steam Deck (4C/8T Zen 2 APU, 15W TDP): cap Normal <= 4 and BelowNormal = 2
@@ -110,11 +110,11 @@ PoolSizingPlan ComputeRecommendedPoolSplit(const eu4_ostune::CpuTopologyInfo& to
 }
 
 bool SteerThreadSoftToPerfCores(void* thread_handle) noexcept {
-    return eu4_ostune::SteerThreadHandleToPerfCores(thread_handle, false);
+    return eng::os::SteerThreadHandleToPerfCores(thread_handle, false);
 }
 
 bool SteerThreadSoftToBackgroundCores(void* thread_handle) noexcept {
-    return eu4_ostune::SteerThreadHandleToEfficiencyCores(thread_handle);
+    return eng::os::SteerThreadHandleToEfficiencyCores(thread_handle);
 }
 
 bool InstallMainThreadAffinityShield(uintptr_t host_base,
@@ -197,7 +197,7 @@ bool InstallMainThreadAffinityShield(uintptr_t host_base,
     g_shield_init_state.store(2, std::memory_order_release);
 
     if (log_path && log_path[0]) {
-        eu4_log::AppendLinePath(log_path, "[tamer] Main-thread single-core affinity shield active");
+        eng::log::AppendLinePath(log_path, "[tamer] Main-thread single-core affinity shield active");
     }
     return true;
 }
@@ -217,8 +217,8 @@ void SafeTaskSpinWait(const volatile uint8_t* state_ptr,
     if (!state_ptr) return;
     if (*state_ptr >= done_threshold) return;
 
-    eu4_ostune::InitOsTune();
-    const auto& topo = eu4_ostune::GetTopologyInfo();
+    eng::os::InitOsTune();
+    const auto& topo = eng::os::GetTopologyInfo();
 
     // Phase 1: short PAUSE spin + bounded WAITPKG C0.1/C0.2 wait (15us deadline) when hardware supports it.
     if (pause_iters > 0u) {

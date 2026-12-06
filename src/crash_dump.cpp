@@ -178,8 +178,8 @@ bool ResolveDumpDirW(const wchar_t* requested, wchar_t* out, size_t cap) noexcep
 
 void WriteCrashDumpOnHelperThread() noexcept {
     // 1. Flush buffered async logs immediately so diagnostic breadcrumbs survive process termination.
-    eu4_log::NotifyProcessTerminating();
-    eu4_log::FlushAll();
+    eng::log::NotifyProcessTerminating();
+    eng::log::FlushAll();
 
     // 2. Ensure target directory exists and build <dir>\<prefix>_<pid>_<YYYYMMDD_HHMMSS>.dmp.
     EnsureDirectoryTreeW(g_dump_dir);
@@ -253,8 +253,8 @@ void WriteCrashDumpOnHelperThread() noexcept {
                     static_cast<unsigned long>(g_crash_ctx.crash_tid),
                     dmp_utf8,
                     ok ? "OK" : "FAILED");
-        eu4_log::AppendLinePath(g_log_path, line);
-        eu4_log::FlushAll();
+        eng::log::AppendLinePath(g_log_path, line);
+        eng::log::FlushAll();
     }
 }
 

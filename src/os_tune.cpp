@@ -11,7 +11,7 @@
 #include <cstring>
 #include <vector>
 
-namespace eu4_ostune {
+namespace eng::os {
 
 namespace {
 
@@ -255,7 +255,7 @@ void InitOsTune() {
     }
 
     // Baseline Win7/Win8.1/Wine safe CPU count before Win10+ CpuSets probe.
-    g_topo.logical_cpus = eu4_cpu::GetCpuFeatures().logical_cpus;
+    g_topo.logical_cpus = eng::cpu::GetCpuFeatures().logical_cpus;
 
     g_topo.eco_qos_disabled = DisableEcoQos();
     DetectCpuPlatformQuirks(g_topo);
@@ -566,7 +566,7 @@ uint32_t GetRecommendedParForWorkers() {
             }
         }
     } else {
-        active_cpus = (g_topo.logical_cpus > 0) ? g_topo.logical_cpus : eu4_cpu::GetCpuFeatures().logical_cpus;
+        active_cpus = (g_topo.logical_cpus > 0) ? g_topo.logical_cpus : eng::cpu::GetCpuFeatures().logical_cpus;
         DWORD_PTR proc_mask = 0, sys_mask = 0;
         if (active_cpus <= 64u &&
             GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask) && proc_mask != 0) {

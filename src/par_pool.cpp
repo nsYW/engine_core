@@ -102,7 +102,7 @@ uint32_t DeterministicPool::ComputeTargetWorkerCount() const {
         uint32_t total = static_cast<uint32_t>(std::clamp(cfg_.max_threads, 1, static_cast<int32_t>(kMaxWorkers + 1u)));
         return (total > 1u) ? (total - 1u) : 0u;
     }
-    uint32_t rec = eu4_ostune::GetRecommendedParForWorkers();
+    uint32_t rec = eng::os::GetRecommendedParForWorkers();
     return (rec > kMaxWorkers) ? kMaxWorkers : rec;
 }
 
@@ -209,7 +209,7 @@ unsigned long __stdcall DeterministicPool::WorkerThreadEntry(void* param) {
 
 void DeterministicPool::WorkerLoop(uint32_t worker_idx) {
     t_worker_idx = worker_idx;
-    eu4_ostune::SteerSimThreadToPerfCores(cfg_.hard_pin_perf_cores);
+    eng::os::SteerSimThreadToPerfCores(cfg_.hard_pin_perf_cores);
     eng::fpu::EnsureDeterministicMxcsr();
 
     uint32_t last_gen = 0u;

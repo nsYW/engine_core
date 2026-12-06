@@ -5,7 +5,7 @@
 #include <cstdio>
 #include <cstring>
 
-namespace eu4_compat {
+namespace eng::compat {
 
 std::atomic<uint32_t> g_dll_load_epoch{1};
 std::atomic<bool>     g_foreign_lexer_hooked{false};
@@ -15,8 +15,8 @@ std::atomic<bool>     g_foreign_heap_hooked{false};
 
 namespace {
 
-uintptr_t g_eu4_base  = 0;
-uintptr_t g_eu4_end   = 0;
+uintptr_t g_host_base  = 0;
+uintptr_t g_host_end   = 0;
 uintptr_t g_self_base = 0;
 uintptr_t g_self_end  = 0;
 
@@ -144,7 +144,7 @@ void ScanLoadedModules() {
     size_t pos = 0;
     for (DWORD i = 0; i < count; ++i) {
         uintptr_t mb = reinterpret_cast<uintptr_t>(mods[i]);
-        if (mb == g_eu4_base || mb == g_self_base) continue;
+        if (mb == g_host_base || mb == g_self_base) continue;
         char full[MAX_PATH] = {};
         if (!GetModuleFileNameA(mods[i], full, MAX_PATH)) continue;
         if (ContainsAsciiICase(full, "\\windows\\system32\\") ||
@@ -188,7 +188,7 @@ void RegisterSelfCodeRange(uintptr_t base, size_t size) {
     }
 }
 
-TargetInspection InspectTargetOwnership(uintptr_t target_addr, uintptr_t eu4_base) {
+TargetInspection InspectTargetOwnership(uintptr_t target_addr, uintptr_t host_base) {
     TargetInspection res{};
     uint8_t raw[20]{};
     size_t read_sz = sizeof(raw);
@@ -308,8 +308,8 @@ TargetInspection InspectTargetOwnership(uintptr_t target_addr, uintptr_t eu4_bas
         return res;
     }
 
-    uintptr_t eu4_end = g_eu4_end;
-    if (eu4_base && eu4_end > eu4_base && final_dst >= eu4_base && final_dst < eu4_end) {
+    uintptr_t host_end = g_host_end;
+    if (host_base && host_end > host_base && final_dst >= host_base && final_dst < host_end) {
         res.kind = OwnerKind::Clean;
         return res;
     }
@@ -372,7 +372,7 @@ bool ProbeForeignLexerHooks(uintptr_t host_base, uintptr_t rva_get_next_token, u
 }
 
 PeIdentity InitCompatShield(uintptr_t host_base, uintptr_t self_base, const char* self_label) {
-    g_eu4_base  = host_base;
+    g_host_base  = host_base;
     g_self_base = self_base;
     if (self_label && self_label[0]) {
         strncpy_s(g_self_label, self_label, _TRUNCATE);
@@ -384,9 +384,9 @@ PeIdentity InitCompatShield(uintptr_t host_base, uintptr_t self_base, const char
     }
 
     PeIdentity id{};
-    if (GetImageBounds(host_base, g_eu4_end, &id.timestamp)) {
+    if (GetImageBounds(host_base, g_host_end, &id.timestamp)) {
         id.valid_pe      = true;
-        id.size_of_image = static_cast<uint32_t>(g_eu4_end - host_base);
+        id.size_of_image = static_cast<uint32_t>(g_host_end - host_base);
     }
     GetImageBounds(self_base, g_self_end, nullptr);
 

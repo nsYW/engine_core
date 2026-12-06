@@ -481,7 +481,7 @@ bool InitD3DShaderCache(const ShaderCacheConfig& cfg) {
     if (!EnsureDirectoryTreeW(norm_dir)) return false;
     if (!VerifyCacheDirWritableW(norm_dir)) {
         if (cfg.log_path && cfg.log_path[0]) {
-            eu4_log::AppendLinePath(cfg.log_path, "[shader_cache] Cache directory not writable — shader cache disabled");
+            eng::log::AppendLinePath(cfg.log_path, "[shader_cache] Cache directory not writable — shader cache disabled");
         }
         return false;
     }
@@ -585,7 +585,7 @@ bool InitD3DShaderCache(const ShaderCacheConfig& cfg) {
     g_init_state.store(2, std::memory_order_release);
 
     if (cfg.log_path && cfg.log_path[0]) {
-        eu4_log::AppendLinePath(cfg.log_path,
+        eng::log::AppendLinePath(cfg.log_path,
             is_delay_iat ? "[shader_cache] DX11 D3DCompile Delay-IAT disk cache active"
                          : "[shader_cache] DX11 D3DCompile IAT disk cache active");
     }

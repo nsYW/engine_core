@@ -1,7 +1,7 @@
 #pragma once
 #include <cstdint>
 
-namespace eu4_cpu {
+namespace eng::cpu {
 
 struct CpuFeatures {
     bool has_ssse3  = false;
@@ -21,6 +21,4 @@ inline bool IsLowRamMachine() {
 
 }
 
-namespace eng {
-namespace cpu = ::eu4_cpu;
-}
+

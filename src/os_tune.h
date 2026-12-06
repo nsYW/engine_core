@@ -1,7 +1,7 @@
 #pragma once
 #include <cstdint>
 
-namespace eu4_ostune {
+namespace eng::os {
 
 struct CpuTopologyInfo {
     uint32_t logical_cpus       = 0;
@@ -91,6 +91,4 @@ inline bool IsAsymmetricTopology() {
 
 }
 
-namespace eng {
-namespace os = ::eu4_ostune;
-}
+

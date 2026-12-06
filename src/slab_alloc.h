@@ -2,7 +2,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace eu4_slab {
+namespace eng::slab {
 
 struct SlabStats {
     uint64_t alloc_hits;
@@ -51,6 +51,4 @@ bool  TestVerifyNtdllPrologues();
 
 }
 
-namespace eng {
-namespace slab = ::eu4_slab;
-}
+

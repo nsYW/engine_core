@@ -2,7 +2,7 @@
 #include <cstdint>
 #include <cstddef>
 
-namespace eu4_log {
+namespace eng::log {
 
 constexpr uint32_t kInvalidChannel = 0xFFFFFFFFu;
 constexpr uint32_t kMaxChannels    = 16u;
@@ -40,6 +40,3 @@ LoggerStats GetLoggerStats();
 
 }
 
-namespace eng {
-namespace log = ::eu4_log;
-}

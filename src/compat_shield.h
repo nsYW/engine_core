@@ -2,7 +2,7 @@
 #include <cstdint>
 #include <atomic>
 
-namespace eu4_compat {
+namespace eng::compat {
 
 enum class OwnerKind : uint8_t {
     Clean = 0,
@@ -57,6 +57,4 @@ const char* GetDetectedForeignModsSummary();
 
 }
 
-namespace eng {
-namespace compat = ::eu4_compat;
-}
+

@@ -11,7 +11,7 @@
 #include <cstdio>
 #include <cstring>
 
-namespace eu4_slab {
+namespace eng::slab {
 
 namespace {
 
@@ -50,7 +50,7 @@ FnRtlSizeHeap       g_orig_rtl_size_heap    = nullptr;
 
 bool g_ntdll_tramp_near = false;
 
-__forceinline HANDLE GetEu4CrtHeap() {
+__forceinline HANDLE GetHostCrtHeap() {
     HANDLE h = g_crt_heap.load(std::memory_order_relaxed);
     if (h) return h;
     HANDLE cur = nullptr;
@@ -115,7 +115,7 @@ LPVOID WINAPI DetourHeapAlloc(HANDLE hHeap, DWORD dwFlags, SIZE_T dwBytes) {
     if (g_accept_new.load(std::memory_order_relaxed) &&
         dwBytes <= kMaxMimallocBytes &&
         (dwFlags & ~kAllowedFlags) == 0 &&
-        hHeap == GetEu4CrtHeap() && hHeap != nullptr) {
+        hHeap == GetHostCrtHeap() && hHeap != nullptr) {
         size_t req = AlignReq16(dwBytes);
         void* p = (dwFlags & HEAP_ZERO_MEMORY) ? mi_zalloc(req) : mi_malloc(req);
         if (p) return p;
@@ -195,13 +195,13 @@ bool VerifyIatPointsToKernelOrNtdll(uintptr_t slot_addr, HMODULE hK32, HMODULE h
 }
 
 void AppendLog(const char* path, const char* line) {
-    eu4_log::AppendLinePath(path, line);
+    eng::log::AppendLinePath(path, line);
 }
 
 void ConfigureMimalloc() {
     mi_process_init();
 
-    const bool low_ram = eu4_cpu::IsLowRamMachine();
+    const bool low_ram = eng::cpu::IsLowRamMachine();
     mi_option_set(mi_option_eager_commit, low_ram ? 0 : 1);
     mi_option_set(mi_option_purge_delay, low_ram ? 10 : 2000);
     mi_option_set(mi_option_show_errors, 0);
@@ -261,7 +261,7 @@ bool InitSlabAllocator(const SlabBinding& binding, const char* log_path) {
         VerifyIatPointsToKernelOrNtdll(host_base + binding.rva_iat_heap_realloc, hK32, hKBase, hNtdll, hXray, "HeapReAlloc", "RtlReAllocateHeap") &&
         VerifyIatPointsToKernelOrNtdll(host_base + binding.rva_iat_heap_size,    hK32, hKBase, hNtdll, hXray, "HeapSize",    "RtlSizeHeap");
     if (!iat_match) {
-        eu4_compat::g_foreign_heap_hooked.store(true, std::memory_order_release);
+        eng::compat::g_foreign_heap_hooked.store(true, std::memory_order_release);
         char msg[240];
         sprintf_s(msg, "[mimalloc] %s IAT slot signature mismatch (possible foreign heap hook) — safe fallback to native heap",
                   binding.host_name ? binding.host_name : "host.exe");
@@ -269,7 +269,7 @@ bool InitSlabAllocator(const SlabBinding& binding, const char* log_path) {
         return false;
     }
 
-    GetEu4CrtHeap();
+    GetHostCrtHeap();
     ConfigureMimalloc();
 
     // Pin DLL in memory permanently before activating ntdll shields so FreeLibrary can never unmap them.
@@ -332,8 +332,8 @@ bool InitSlabAllocator(const SlabBinding& binding, const char* log_path) {
     char msg[240];
     sprintf_s(msg, "  [IAT+RtlShield %s] Microsoft mimalloc v2.1.9 (eager_commit=%d, purge=%dms, W^X RX tramp, %s ntdll shield) : OK",
               binding.log_tag ? binding.log_tag : "engine",
-              eu4_cpu::IsLowRamMachine() ? 0 : 1,
-              eu4_cpu::IsLowRamMachine() ? 10 : 2000,
+              eng::cpu::IsLowRamMachine() ? 0 : 1,
+              eng::cpu::IsLowRamMachine() ? 10 : 2000,
               g_ntdll_tramp_near ? "5B-near" : "14B-abs");
     AppendLog(log_path, msg);
     return true;

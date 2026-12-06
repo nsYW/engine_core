@@ -2,7 +2,7 @@
 // -----------------------------------------------------------------------------
 // engine_core: Threadpool Tamer for multi-core Clausewitz engines (HOI4 / Stellaris).
 // - Hybrid P/E topology-aware worker sizing (eliminates 2*N oversubscription thrash)
-// - Main-thread single-core affinity pin shield (neutralizes hoi4+0x229752c)
+// - Main-thread single-core affinity pin shield (neutralizes host main-thread single-core pinning)
 // - Soft CPU-Set steering (zero priority-inversion / starvation risk)
 // - Deadlock-free bounded CTask::Wait() backoff primitive (no infinite CV wait!)
 // -----------------------------------------------------------------------------
@@ -34,7 +34,7 @@ struct TamerStats {
 
 // Pure-logic worker-tier sizing for 3-tier Clausewitz CTaskThreadPool.
 // Guarantees >= 4 normal & >= 2 below_normal (100% deadlock-free floor verified in HOI4/Stellaris).
-PoolSizingPlan ComputeRecommendedPoolSplit(const eu4_ostune::CpuTopologyInfo& topo) noexcept;
+PoolSizingPlan ComputeRecommendedPoolSplit(const eng::os::CpuTopologyInfo& topo) noexcept;
 
 // Softly steers the given Win32 thread handle (nullptr => current thread) to P-cores or E-cores
 // using SetThreadSelectedCpuSets (soft scheduling hint; never hard-pins or starves).
@@ -42,7 +42,7 @@ bool SteerThreadSoftToPerfCores(void* thread_handle = nullptr) noexcept;
 bool SteerThreadSoftToBackgroundCores(void* thread_handle = nullptr) noexcept;
 
 // Installs an IAT hook on host_base's KERNEL32!SetThreadAffinityMask that neutralizes
-// single-core hard-pinning of the main thread (such as hoi4+0x229752c pinning bit (N/2)+1),
+// single-core hard-pinning of the main thread (such as host startup pinning to a single logical bit),
 // replacing it with soft P-core steering while passing multi-core masks through untouched.
 bool InstallMainThreadAffinityShield(uintptr_t host_base,
                                      uint32_t main_tid = 0u,

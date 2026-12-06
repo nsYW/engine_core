@@ -494,7 +494,7 @@ PoolChunk* AddPoolChunk(uintptr_t anchor_addr, bool allow_far_fallback, bool thr
     c.unwind_table         = nullptr;
     c.unwind_registered    = false;
 
-    eu4_compat::RegisterSelfCodeRange(reinterpret_cast<uintptr_t>(c.base), c.size);
+    eng::compat::RegisterSelfCodeRange(reinterpret_cast<uintptr_t>(c.base), c.size);
     if (!threads_suspended) {
         RegisterPendingUnwindTablesLocked();
     }

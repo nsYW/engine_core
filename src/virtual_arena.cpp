@@ -45,8 +45,8 @@ bool AllocWxDualMapImpl(size_t min_bytes, bool prefer_large_pages, WxDualMap& ou
     if (min_bytes == 0) return false;
     const size_t sz = (min_bytes + 65535u) & ~size_t(65535u);
 
-    if (prefer_large_pages && !eu4_cpu::IsLowRamMachine() && eu4_ostune::CanUseLargePages()) {
-        const size_t lp_min = eu4_ostune::GetLargePageMinBytes();
+    if (prefer_large_pages && !eng::cpu::IsLowRamMachine() && eng::os::CanUseLargePages()) {
+        const size_t lp_min = eng::os::GetLargePageMinBytes();
         if (lp_min > 0 && (lp_min & (lp_min - 1u)) == 0) {
             const size_t lp_sz = (sz + lp_min - 1u) & ~(lp_min - 1u);
             HANDLE hMap = CreateFileMappingW(
@@ -211,8 +211,8 @@ bool AllocDataRegion(size_t min_bytes, bool prefer_large_pages, DataRegion& out)
     out = {};
     if (min_bytes == 0) return false;
 
-    if (prefer_large_pages && !eu4_cpu::IsLowRamMachine() && eu4_ostune::CanUseLargePages()) {
-        const size_t lp_min = eu4_ostune::GetLargePageMinBytes();
+    if (prefer_large_pages && !eng::cpu::IsLowRamMachine() && eng::os::CanUseLargePages()) {
+        const size_t lp_min = eng::os::GetLargePageMinBytes();
         if (lp_min > 0 && (lp_min & (lp_min - 1u)) == 0) {
             const size_t lp_sz = (min_bytes + lp_min - 1u) & ~(lp_min - 1u);
             void* p = VirtualAlloc(nullptr, lp_sz, MEM_COMMIT | MEM_RESERVE | MEM_LARGE_PAGES, PAGE_READWRITE);

@@ -397,7 +397,7 @@ void AsyncCommitSpool::WorkerLoop() {
         }
     } exit_guard{this};
 
-    eu4_ostune::SteerBackgroundThreadToEfficiencyCores();
+    eng::os::SteerBackgroundThreadToEfficiencyCores();
     eng::fpu::EnsureDeterministicMxcsr();
 
     auto* srw      = reinterpret_cast<SRWLOCK*>(&srw_storage_);

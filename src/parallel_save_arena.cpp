@@ -46,7 +46,7 @@ uint32_t ResolveThreadCount(uint32_t max_threads, const eng::par::DeterministicP
         const uint32_t target = pool->ComputeTargetWorkerCount() + 1u;
         return (target < 1u) ? 1u : target;
     }
-    uint32_t rec = eu4_ostune::GetRecommendedParForWorkers() + 1u;
+    uint32_t rec = eng::os::GetRecommendedParForWorkers() + 1u;
     if (rec <= 1u) {
         const uint32_t hw = std::thread::hardware_concurrency();
         rec = (hw > 1u) ? hw : 1u;

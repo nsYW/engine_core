@@ -628,7 +628,7 @@ unsigned long __stdcall DirectPrefetchWorkerEntry(void* raw_param) {
         }
     } guard{state};
 
-    eu4_ostune::SteerBackgroundThreadToEfficiencyCores();
+    eng::os::SteerBackgroundThreadToEfficiencyCores();
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     eng::fpu::EnsureDeterministicMxcsr();
 
@@ -722,7 +722,7 @@ unsigned long __stdcall PoolCoordinatorEntry(void* raw_param) {
         }
     } guard{state};
 
-    eu4_ostune::SteerBackgroundThreadToEfficiencyCores();
+    eng::os::SteerBackgroundThreadToEfficiencyCores();
     eng::fpu::EnsureDeterministicMxcsr();
 
     auto* pool = state->pool;

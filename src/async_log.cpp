@@ -7,7 +7,7 @@
 #include <cwchar>
 #include <new>
 
-namespace eu4_log {
+namespace eng::log {
 
 namespace {
 
@@ -371,7 +371,7 @@ void DrainAllRingsLocked() {
 }
 
 DWORD WINAPI DrainThreadProc(LPVOID) {
-    eu4_ostune::SteerBackgroundThreadToEfficiencyCores();
+    eng::os::SteerBackgroundThreadToEfficiencyCores();
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 
     while (!g_log.stop_flag.load(std::memory_order_acquire)) {

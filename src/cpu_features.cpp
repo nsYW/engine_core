@@ -7,7 +7,7 @@
 #include <intrin.h>
 #include "cpu_features.h"
 
-namespace eu4_cpu {
+namespace eng::cpu {
 
 namespace {
 

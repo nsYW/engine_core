@@ -156,17 +156,17 @@ bool ParallelDeflateRaw(
         : (1u * 1024u * 1024u);
     const size_t num_chunks = (src_len + chunk_size - 1u) / chunk_size;
 
-    unsigned hw = eu4_cpu::GetCpuFeatures().logical_cpus;
+    unsigned hw = eng::cpu::GetCpuFeatures().logical_cpus;
     if (hw == 0) hw = 4;
     int eff_max_threads = max_threads;
-    if (eu4_cpu::IsLowRamMachine() && eff_max_threads > 2) {
+    if (eng::cpu::IsLowRamMachine() && eff_max_threads > 2) {
         eff_max_threads = 2;
     }
     size_t capped_threads = static_cast<size_t>((std::min)(
         (std::max)(1, eff_max_threads), static_cast<int>(hw)));
     size_t worker_cnt = (std::min)(capped_threads, num_chunks);
 
-    const size_t wave_size = eu4_cpu::IsLowRamMachine() ? (std::max)(worker_cnt, static_cast<size_t>(2u)) : num_chunks;
+    const size_t wave_size = eng::cpu::IsLowRamMachine() ? (std::max)(worker_cnt, static_cast<size_t>(2u)) : num_chunks;
     out_deflate.clear();
     uint32_t acc_crc = base_crc;
 
