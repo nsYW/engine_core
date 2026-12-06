@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <tlhelp32.h>
+#include <intrin.h>
 #include "hook_util.h"
 #include "compat_shield.h"
 #include "x64_len_dec.h"
@@ -11,32 +12,82 @@ namespace perf_hook {
 
 namespace {
 
-constexpr size_t kChunkSize     = 64 * 1024;
-constexpr size_t kMaxPoolChunks = 32;
-constexpr size_t kMaxHooks      = 1024;
+constexpr size_t kChunkSize        = 64 * 1024;
+constexpr size_t kChunkUnwindResv  = 16; // Offset 0..15 reserved for 4-byte leaf UNWIND_INFO + 16B alignment
+constexpr size_t kMaxPoolChunks    = 32;
+constexpr size_t kMaxHooks         = 1024;
+
+constexpr unsigned char kEndbr64Bytes[4] = { 0xF3u, 0x0Fu, 0x1Eu, 0xFAu };
+constexpr unsigned char kLeafUnwindInfo[4] = { 0x01u, 0x00u, 0x00u, 0x00u };
 
 using FnVirtualAlloc2 = PVOID(WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);
+using FnRtlAddGrowableFunctionTable = DWORD(NTAPI*)(
+    PVOID* DynamicTable,
+    PRUNTIME_FUNCTION FunctionTable,
+    DWORD EntryCount,
+    DWORD MaximumEntryCount,
+    ULONG_PTR RangeBase,
+    ULONG_PTR RangeEnd);
+using FnRtlDeleteGrowableFunctionTable = VOID(NTAPI*)(PVOID DynamicTable);
 
-// Pre-resolved outside SuspendedThreads so allocating a new chunk while threads are suspended
-// NEVER touches the OS Loader Lock or PEB module list!
-std::atomic<int> g_va2_state{0};
-FnVirtualAlloc2  g_pVirtualAlloc2 = nullptr;
+// Pre-resolved outside SuspendedThreads so allocating a new chunk or registering unwind tables
+// NEVER touches the OS Loader Lock or PEB module list while threads are suspended.
+std::atomic<int>                 g_os_api_state{0};
+FnVirtualAlloc2                  g_pVirtualAlloc2                  = nullptr;
+FnRtlAddGrowableFunctionTable    g_pRtlAddGrowableFunctionTable    = nullptr;
+FnRtlDeleteGrowableFunctionTable g_pRtlDeleteGrowableFunctionTable = nullptr;
 
-void EnsureVirtualAlloc2Resolved() noexcept {
-    if (g_va2_state.load(std::memory_order_acquire) == 2) return;
+void EnsureOsApisResolved() noexcept {
+    if (g_os_api_state.load(std::memory_order_acquire) == 2) return;
     int exp = 0;
-    if (g_va2_state.compare_exchange_strong(exp, 1, std::memory_order_acq_rel)) {
+    if (g_os_api_state.compare_exchange_strong(exp, 1, std::memory_order_acq_rel)) {
         HMODULE kb = GetModuleHandleW(L"kernelbase.dll");
         if (kb) {
             g_pVirtualAlloc2 = reinterpret_cast<FnVirtualAlloc2>(GetProcAddress(kb, "VirtualAlloc2"));
         }
-        g_va2_state.store(2, std::memory_order_release);
+        HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+        if (nt) {
+            g_pRtlAddGrowableFunctionTable = reinterpret_cast<FnRtlAddGrowableFunctionTable>(
+                GetProcAddress(nt, "RtlAddGrowableFunctionTable"));
+            g_pRtlDeleteGrowableFunctionTable = reinterpret_cast<FnRtlDeleteGrowableFunctionTable>(
+                GetProcAddress(nt, "RtlDeleteGrowableFunctionTable"));
+        }
+        g_os_api_state.store(2, std::memory_order_release);
     } else {
-        while (g_va2_state.load(std::memory_order_acquire) != 2) {
+        while (g_os_api_state.load(std::memory_order_acquire) != 2) {
             YieldProcessor();
         }
     }
 }
+
+// Direct kernel VirtualAlloc RAII scratch buffer (zero CRT heap / RtlpHeapLock contact).
+struct VirtualAllocScratch {
+    uint8_t* ptr  = nullptr;
+    size_t   size = 0;
+
+    bool Alloc(size_t bytes) noexcept {
+        Reset();
+        if (bytes == 0u) return false;
+        void* mem = VirtualAlloc(nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!mem) return false;
+        ptr  = reinterpret_cast<uint8_t*>(mem);
+        size = bytes;
+        return true;
+    }
+
+    void Reset() noexcept {
+        if (ptr) {
+            VirtualFree(ptr, 0, MEM_RELEASE);
+            ptr  = nullptr;
+            size = 0;
+        }
+    }
+
+    ~VirtualAllocScratch() noexcept { Reset(); }
+    VirtualAllocScratch() = default;
+    VirtualAllocScratch(const VirtualAllocScratch&) = delete;
+    VirtualAllocScratch& operator=(const VirtualAllocScratch&) = delete;
+};
 
 SRWLOCK               g_reg_lock = SRWLOCK_INIT;
 std::atomic<uint32_t> g_reg_owner_tid{0};
@@ -66,72 +117,154 @@ struct RegistryLockGuard {
 };
 
 struct PoolChunk {
-    unsigned char* base    = nullptr;
-    size_t         size    = 0;
-    size_t         used    = 0;
-    uintptr_t      anchor  = 0;
-    bool           is_near = false;
-    bool           is_rx   = false;
+    unsigned char*   base              = nullptr;
+    size_t           size              = 0;
+    size_t           used              = 0;
+    uintptr_t        anchor            = 0;
+    bool             is_near           = false;
+    bool             is_rx             = false;
+    RUNTIME_FUNCTION rt_func           = {};
+    void*            unwind_table      = nullptr;
+    bool             unwind_registered = false;
 };
 
 PoolChunk  g_chunks[kMaxPoolChunks]{};
 size_t     g_chunk_count = 0;
 HookRecord g_hooks[kMaxHooks]{};
 uint32_t   g_hook_owner_tid[kMaxHooks]{};
+uintptr_t  g_hook_entry_addr[kMaxHooks]{}; // Original pre-CET-shift entry address for UninstallPatchByTarget
 size_t     g_hook_count = 0;
 
-inline HookRecord& AllocHookRecordLocked() noexcept {
-    g_hook_owner_tid[g_hook_count] = GetCurrentThreadId();
-    return g_hooks[g_hook_count++];
+inline HookRecord& AllocHookRecordLocked(uintptr_t orig_entry_addr = 0u) noexcept {
+    const size_t idx = g_hook_count++;
+    g_hook_owner_tid[idx]  = GetCurrentThreadId();
+    g_hook_entry_addr[idx] = orig_entry_addr;
+    return g_hooks[idx];
 }
 
 struct SuspendedThreads {
-    static constexpr size_t kMaxSuspended = 256;
-    HANDLE handles[kMaxSuspended]{};
-    size_t count = 0;
+    static constexpr size_t kInlineCap     = 256;
+    static constexpr size_t kMaxDynamicCap = 16384;
 
-    void SuspendOthers(uintptr_t patch_start, size_t patch_len) {
-        DWORD self_tid = GetCurrentThreadId();
-        DWORD self_pid = GetCurrentProcessId();
-        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-        if (snap == INVALID_HANDLE_VALUE) return;
+    HANDLE  inline_handles[kInlineCap]{};
+    DWORD   inline_tids[kInlineCap]{};
+    HANDLE* handles      = inline_handles;
+    DWORD*  tids         = inline_tids;
+    HANDLE* heap_handles = nullptr;
+    DWORD*  heap_tids    = nullptr;
+    size_t  capacity     = kInlineCap;
+    size_t  count        = 0;
 
-        THREADENTRY32 te{};
-        te.dwSize = sizeof(te);
-        if (Thread32First(snap, &te)) {
-            do {
-                if (te.th32OwnerProcessID == self_pid && te.th32ThreadID != self_tid) {
-                    if (count >= kMaxSuspended) break;
-                    HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, te.th32ThreadID);
-                    if (h) {
-                        if (SuspendThread(h) != static_cast<DWORD>(-1)) {
-                            if (patch_start != 0 && patch_len > 0) {
-                                for (int retry = 0; retry < 8; ++retry) {
-                                    CONTEXT ctx{};
-                                    ctx.ContextFlags = CONTEXT_CONTROL;
-                                    if (!GetThreadContext(h, &ctx)) break;
-                                    if (ctx.Rip >= patch_start && ctx.Rip < patch_start + patch_len) {
-                                        ResumeThread(h);
-                                        Sleep(0);
-                                        if (SuspendThread(h) == static_cast<DWORD>(-1)) {
-                                            CloseHandle(h);
-                                            h = nullptr;
-                                            break;
-                                        }
-                                    } else {
-                                        break;
-                                    }
-                                }
+    SuspendedThreads() = default;
+    SuspendedThreads(const SuspendedThreads&) = delete;
+    SuspendedThreads& operator=(const SuspendedThreads&) = delete;
+
+    bool ContainsTid(DWORD tid) const noexcept {
+        for (size_t i = 0; i < count; ++i) {
+            if (tids[i] == tid) return true;
+        }
+        return false;
+    }
+
+    bool GrowIfNeeded() noexcept {
+        if (count < capacity) return true;
+        if (capacity >= kMaxDynamicCap) return false;
+        size_t new_cap = capacity * 2;
+        if (new_cap > kMaxDynamicCap) new_cap = kMaxDynamicCap;
+        // Direct kernel VirtualAlloc instead of CRT/NT heap so already-suspended
+        // threads holding RtlpHeapLock can NEVER deadlock this growth path.
+        void* mem_h = VirtualAlloc(nullptr, new_cap * sizeof(HANDLE), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!mem_h) return false;
+        void* mem_t = VirtualAlloc(nullptr, new_cap * sizeof(DWORD), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!mem_t) {
+            VirtualFree(mem_h, 0, MEM_RELEASE);
+            return false;
+        }
+        auto* new_h = reinterpret_cast<HANDLE*>(mem_h);
+        auto* new_t = reinterpret_cast<DWORD*>(mem_t);
+        memcpy(new_h, handles, count * sizeof(HANDLE));
+        memcpy(new_t, tids, count * sizeof(DWORD));
+        if (heap_handles) VirtualFree(heap_handles, 0, MEM_RELEASE);
+        if (heap_tids)    VirtualFree(heap_tids, 0, MEM_RELEASE);
+        heap_handles = new_h;
+        heap_tids    = new_t;
+        handles      = new_h;
+        tids         = new_t;
+        capacity     = new_cap;
+        return true;
+    }
+
+    bool SuspendOthers(uintptr_t patch_start, size_t patch_len) {
+        const DWORD self_tid = GetCurrentThreadId();
+        const DWORD self_pid = GetCurrentProcessId();
+
+        // 2-pass stabilization loop (max 3 passes): re-snapshot until zero newly spawned
+        // un-suspended threads are found so threads created mid-pass are never missed.
+        constexpr int kMaxStabilizePasses = 3;
+        for (int pass = 0; pass < kMaxStabilizePasses; ++pass) {
+            HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if (snap == INVALID_HANDLE_VALUE) {
+                ResumeAll();
+                return false;
+            }
+
+            bool ok = true;
+            size_t newly_suspended = 0u;
+            THREADENTRY32 te{};
+            te.dwSize = sizeof(te);
+            if (Thread32First(snap, &te)) {
+                do {
+                    if (te.th32OwnerProcessID == self_pid && te.th32ThreadID != self_tid) {
+                        if (ContainsTid(te.th32ThreadID)) continue;
+                        if (!GrowIfNeeded()) {
+                            ok = false;
+                            break;
+                        }
+                        HANDLE h = OpenThread(
+                            THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION,
+                            FALSE, te.th32ThreadID);
+                        if (!h) {
+                            // Thread may have exited between snapshot and OpenThread.
+                            if (GetLastError() == ERROR_INVALID_PARAMETER) {
+                                continue;
                             }
-                            if (h) handles[count++] = h;
+                            ok = false;
+                            break;
+                        }
+                        if (SuspendThread(h) != static_cast<DWORD>(-1)) {
+                            handles[count] = h;
+                            tids[count]    = te.th32ThreadID;
+                            ++count;
+                            ++newly_suspended;
                         } else {
+                            DWORD exit_code = 0;
+                            const bool exited = (GetExitCodeThread(h, &exit_code) && exit_code != STILL_ACTIVE);
                             CloseHandle(h);
+                            if (!exited) {
+                                ok = false;
+                                break;
+                            }
                         }
                     }
-                }
-            } while (Thread32Next(snap, &te));
+                } while (Thread32Next(snap, &te));
+            }
+            CloseHandle(snap);
+            if (!ok) {
+                ResumeAll();
+                return false;
+            }
+            if (newly_suspended == 0u) {
+                break;
+            }
         }
-        CloseHandle(snap);
+
+        if (patch_start != 0 && patch_len > 0) {
+            if (!EnsureRipNotInRange(patch_start, patch_len)) {
+                ResumeAll();
+                return false;
+            }
+        }
+        return true;
     }
 
     bool EnsureRipNotInRange(uintptr_t patch_start, size_t patch_len) {
@@ -144,17 +277,29 @@ struct SuspendedThreads {
                 CONTEXT ctx{};
                 ctx.ContextFlags = CONTEXT_CONTROL;
                 if (!GetThreadContext(h, &ctx)) {
-                    clear = true;
-                    break;
+                    // Fail-closed: only treat as clear if the thread is confirmed dead/exited.
+                    DWORD exit_code = 0;
+                    if (GetExitCodeThread(h, &exit_code) && exit_code != STILL_ACTIVE) {
+                        CloseHandle(h);
+                        handles[i] = nullptr;
+                        clear = true;
+                        break;
+                    }
+                    return false;
                 }
                 if (ctx.Rip >= patch_start && ctx.Rip < patch_start + patch_len) {
                     ResumeThread(h);
                     Sleep(0);
                     if (SuspendThread(h) == static_cast<DWORD>(-1)) {
+                        DWORD exit_code = 0;
+                        const bool exited = (GetExitCodeThread(h, &exit_code) && exit_code != STILL_ACTIVE);
                         CloseHandle(h);
                         handles[i] = nullptr;
-                        clear = true;
-                        break;
+                        if (exited) {
+                            clear = true;
+                            break;
+                        }
+                        return false;
                     }
                 } else {
                     clear = true;
@@ -174,8 +319,20 @@ struct SuspendedThreads {
                 CloseHandle(h);
                 handles[i] = nullptr;
             }
+            tids[i] = 0u;
         }
         count = 0;
+        if (heap_handles) {
+            VirtualFree(heap_handles, 0, MEM_RELEASE);
+            heap_handles = nullptr;
+            handles      = inline_handles;
+        }
+        if (heap_tids) {
+            VirtualFree(heap_tids, 0, MEM_RELEASE);
+            heap_tids = nullptr;
+            tids      = inline_tids;
+        }
+        capacity = kInlineCap;
     }
 
     ~SuspendedThreads() {
@@ -284,7 +441,29 @@ bool EnsureChunkWritable(PoolChunk& c, bool threads_suspended) {
     return true;
 }
 
-PoolChunk* AddPoolChunk(uintptr_t anchor_addr, bool allow_far_fallback) {
+// Registers growable x64 RUNTIME_FUNCTION + UNWIND_INFO tables for any newly created chunks.
+// MUST ONLY be called when no other threads are suspended (acquires ntdll dynamic function table lock).
+void RegisterPendingUnwindTablesLocked() noexcept {
+    if (!g_pRtlAddGrowableFunctionTable) return;
+    for (size_t i = 0; i < g_chunk_count; ++i) {
+        PoolChunk& c = g_chunks[i];
+        if (!c.base || c.unwind_registered) continue;
+        void* table = nullptr;
+        const DWORD status = g_pRtlAddGrowableFunctionTable(
+            &table,
+            &c.rt_func,
+            1u,
+            1u,
+            reinterpret_cast<ULONG_PTR>(c.base),
+            reinterpret_cast<ULONG_PTR>(c.base + c.size));
+        if (status == 0u && table) {
+            c.unwind_table      = table;
+            c.unwind_registered = true;
+        }
+    }
+}
+
+PoolChunk* AddPoolChunk(uintptr_t anchor_addr, bool allow_far_fallback, bool threads_suspended) {
     if (g_chunk_count >= kMaxPoolChunks) return nullptr;
     unsigned char* p = nullptr;
     bool is_near = false;
@@ -299,20 +478,36 @@ PoolChunk* AddPoolChunk(uintptr_t anchor_addr, bool allow_far_fallback) {
     }
     if (!p) return nullptr;
 
+    // Place valid 4-byte leaf UNWIND_INFO at offset 0 of the chunk (RVA = 0 relative to chunk base).
+    memcpy(p, kLeafUnwindInfo, sizeof(kLeafUnwindInfo));
+
     PoolChunk& c = g_chunks[g_chunk_count++];
-    c.base    = p;
-    c.size    = kChunkSize;
-    c.used    = 0;
-    c.anchor  = anchor_addr;
-    c.is_near = is_near;
-    c.is_rx   = false;
+    c.base                 = p;
+    c.size                 = kChunkSize;
+    c.used                 = kChunkUnwindResv;
+    c.anchor               = anchor_addr;
+    c.is_near              = is_near;
+    c.is_rx                = false;
+    c.rt_func.BeginAddress = static_cast<DWORD>(kChunkUnwindResv);
+    c.rt_func.EndAddress   = static_cast<DWORD>(kChunkSize);
+    c.rt_func.UnwindData   = 0u;
+    c.unwind_table         = nullptr;
+    c.unwind_registered    = false;
+
     eu4_compat::RegisterSelfCodeRange(reinterpret_cast<uintptr_t>(c.base), c.size);
+    if (!threads_suspended) {
+        RegisterPendingUnwindTablesLocked();
+    }
     return &c;
 }
 
-void* AllocCodeInternal(uintptr_t anchor_addr, size_t bytes, bool threads_suspended, bool* out_is_near) {
+void* AllocCodeInternal(uintptr_t anchor_addr,
+                        size_t bytes,
+                        bool threads_suspended,
+                        bool* out_is_near,
+                        bool allow_far_fallback = true) {
     if (out_is_near) *out_is_near = false;
-    if (bytes == 0 || bytes > kChunkSize) return nullptr;
+    if (bytes == 0 || bytes > (kChunkSize - kChunkUnwindResv)) return nullptr;
 
     for (size_t i = 0; i < g_chunk_count; ++i) {
         PoolChunk& c = g_chunks[i];
@@ -327,7 +522,7 @@ void* AllocCodeInternal(uintptr_t anchor_addr, size_t bytes, bool threads_suspen
         return reinterpret_cast<void*>(cand);
     }
 
-    PoolChunk* created = AddPoolChunk(anchor_addr, true);
+    PoolChunk* created = AddPoolChunk(anchor_addr, allow_far_fallback, threads_suspended);
     if (!created) return nullptr;
     size_t aligned = (created->used + 15) & ~size_t(15);
     if (aligned + bytes > created->size) return nullptr;
@@ -357,9 +552,15 @@ bool RelocatePrologueToTrampoline(uintptr_t target_addr,
                                   size_t patch_len,
                                   unsigned char* tramp,
                                   size_t tramp_cap) {
+    if (!tramp || tramp_cap < 4u + 14u) return false;
     const uintptr_t tramp_addr = reinterpret_cast<uintptr_t>(tramp);
+
+    // Always emit Intel CET ENDBR64 (F3 0F 1E FA) at tramp[0..3] so indirect calls
+    // through *out_orig (g_orig_fn(...)) are 100% CET-IBT compliant.
+    memcpy(tramp, kEndbr64Bytes, sizeof(kEndbr64Bytes));
+
     size_t src_pos = 0;
-    size_t dst_pos = 0;
+    size_t dst_pos = sizeof(kEndbr64Bytes);
 
     while (src_pos < patch_len) {
         const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(orig_bytes + src_pos, patch_len - src_pos);
@@ -382,6 +583,11 @@ bool RelocatePrologueToTrampoline(uintptr_t target_addr,
             memcpy(tramp + dst_pos + ins.disp_off, &d32, 4);
             dst_pos += ins.len;
         } else if (ins.is_direct_call_rel32 || ins.is_direct_jmp_rel32) {
+            if (ins.is_direct_call_rel32 && (src_pos + ins.len) < patch_len) {
+                // Fail-closed: an in-flight call's return address (target_addr + src_pos + ins.len)
+                // lies strictly inside the overwritten patch region (e.g. InlineAbs14) and would be torn on RET.
+                return false;
+            }
             const int64_t orig_tgt = static_cast<int64_t>(target_addr + src_pos + ins.len) +
                                      static_cast<int64_t>(ins.rel32);
             if (orig_tgt >= static_cast<int64_t>(target_addr) &&
@@ -418,47 +624,80 @@ bool RelocatePrologueToTrampoline(uintptr_t target_addr,
 }
 
 void WritePatchedBytes(unsigned char* target, const unsigned char* patch, size_t len) {
-    uintptr_t addr = reinterpret_cast<uintptr_t>(target);
-    if (len <= 8 && ((addr & 0x3Fu) + 8u) <= 64u) {
-        uint64_t val = *reinterpret_cast<const uint64_t*>(target);
-        memcpy(&val, patch, len);
-        InterlockedExchange64(reinterpret_cast<volatile LONG64*>(target), static_cast<LONG64>(val));
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(target);
+    if (len <= 8u && ((addr & 0x3Fu) + 8u) <= 64u) {
+        auto* slot = reinterpret_cast<volatile LONG64*>(target);
+        for (;;) {
+            const LONG64 old_val = *slot;
+            uint64_t new_val = static_cast<uint64_t>(old_val);
+            memcpy(&new_val, patch, len);
+            if (_InterlockedCompareExchange64(slot, static_cast<LONG64>(new_val), old_val) == old_val) {
+                break;
+            }
+        }
+    } else if (len <= 16u && ((addr & 0x0Fu) + len) <= 16u) {
+        // Atomic 16-byte LOCK CMPXCHG16B covering aligned 16B slot (same page as target).
+        const uintptr_t base16 = addr & ~uintptr_t(0x0Fu);
+        const size_t    off16  = static_cast<size_t>(addr - base16);
+        auto* slot128 = reinterpret_cast<volatile LONG64*>(base16);
+        LONG64 cmp[2];
+        cmp[0] = slot128[0];
+        cmp[1] = slot128[1];
+        for (;;) {
+            unsigned char merged[16];
+            memcpy(merged, cmp, 16);
+            memcpy(merged + off16, patch, len);
+            LONG64 exch_lo = 0;
+            LONG64 exch_hi = 0;
+            memcpy(&exch_lo, merged, 8);
+            memcpy(&exch_hi, merged + 8, 8);
+            if (_InterlockedCompareExchange128(slot128, exch_hi, exch_lo, cmp) != 0) {
+                break;
+            }
+        }
     } else {
         memcpy(target, patch, len);
     }
 }
 
-void RestoreRecord(HookRecord& rec) {
-    if (!rec.active) return;
+bool RestoreRecord(HookRecord& rec) {
+    if (!rec.active) return false;
     if (rec.kind == HookKind::VTableAtomic || rec.kind == HookKind::PtrSlot) {
         DWORD old_prot = 0;
-        if (VirtualProtect(reinterpret_cast<void*>(rec.target_addr), sizeof(void*), PAGE_READWRITE, &old_prot)) {
-            InterlockedExchangePointer(reinterpret_cast<void* volatile*>(rec.target_addr), rec.trampoline);
-            DWORD tmp = 0;
-            VirtualProtect(reinterpret_cast<void*>(rec.target_addr), sizeof(void*), old_prot, &tmp);
+        if (!VirtualProtect(reinterpret_cast<void*>(rec.target_addr), sizeof(void*), PAGE_READWRITE, &old_prot)) {
+            return false;
         }
+        InterlockedExchangePointer(reinterpret_cast<void* volatile*>(rec.target_addr), rec.trampoline);
+        DWORD tmp = 0;
+        VirtualProtect(reinterpret_cast<void*>(rec.target_addr), sizeof(void*), old_prot, &tmp);
+        rec.active = false;
+        return true;
     } else {
         auto* target = reinterpret_cast<unsigned char*>(rec.target_addr);
         SuspendedThreads local_guard;
         bool rip_safe = true;
         if (!g_in_batch) {
-            local_guard.SuspendOthers(rec.target_addr, rec.patch_len);
+            if (!local_guard.SuspendOthers(rec.target_addr, rec.patch_len)) {
+                return false;
+            }
             rip_safe = local_guard.EnsureRipNotInRange(rec.target_addr, rec.patch_len);
         } else {
             rip_safe = g_batch_guard.EnsureRipNotInRange(rec.target_addr, rec.patch_len);
         }
         if (!rip_safe) {
-            return;
+            return false;
         }
         DWORD old_prot = 0;
-        if (VirtualProtect(target, rec.patch_len, PAGE_EXECUTE_READWRITE, &old_prot)) {
-            WritePatchedBytes(target, rec.orig_bytes, rec.patch_len);
-            DWORD tmp = 0;
-            VirtualProtect(target, rec.patch_len, old_prot, &tmp);
-            FlushInstructionCache(GetCurrentProcess(), target, rec.patch_len);
+        if (!VirtualProtect(target, rec.patch_len, PAGE_EXECUTE_READWRITE, &old_prot)) {
+            return false;
         }
+        WritePatchedBytes(target, rec.orig_bytes, rec.patch_len);
+        DWORD tmp = 0;
+        VirtualProtect(target, rec.patch_len, old_prot, &tmp);
+        FlushInstructionCache(GetCurrentProcess(), target, rec.patch_len);
+        rec.active = false;
+        return true;
     }
-    rec.active = false;
 }
 
 bool SealNearPoolLocked() {
@@ -477,7 +716,336 @@ bool SealNearPoolLocked() {
     return all_ok;
 }
 
+// ---------------------------------------------------------------------------
+// Zero-heap, zero-loader-lock PE64 .pdata + UNW_FLAG_CHAININFO cold-chunk verifier
+// ---------------------------------------------------------------------------
+
+struct MappedPePdataInfo {
+    uintptr_t               mod_base      = 0;
+    uint32_t                size_of_image = 0;
+    const RUNTIME_FUNCTION* pdata         = nullptr;
+    size_t                  pdata_count   = 0;
+    uint32_t                primary_begin = 0;
+    uint32_t                primary_end   = 0;
+    bool                    valid         = false;
+    bool                    has_primary   = false;
+};
+
+uint32_t ResolvePdataPrimaryBeginSafe(uintptr_t mod_base,
+                                      uint32_t size_of_image,
+                                      uint32_t begin_rva,
+                                      uint32_t unwind_rva) noexcept {
+    uint32_t cur_begin  = begin_rva;
+    uint32_t cur_unwind = unwind_rva;
+    __try {
+        for (int hop = 0; hop < 8; ++hop) {
+            if ((cur_unwind & 1u) != 0u) {
+                const uint32_t rf_rva = cur_unwind & ~1u;
+                if (rf_rva > size_of_image || size_of_image - rf_rva < sizeof(RUNTIME_FUNCTION)) break;
+                const auto* rf = reinterpret_cast<const RUNTIME_FUNCTION*>(mod_base + rf_rva);
+                if (rf->EndAddress <= rf->BeginAddress || rf->EndAddress > size_of_image) break;
+                if (rf->BeginAddress == cur_begin && rf->UnwindData == cur_unwind) break;
+                cur_begin  = rf->BeginAddress;
+                cur_unwind = rf->UnwindData;
+                continue;
+            }
+            if (cur_unwind > size_of_image || size_of_image - cur_unwind < 4u) break;
+            const auto* ui = reinterpret_cast<const uint8_t*>(mod_base + cur_unwind);
+            const uint8_t ver_flags = ui[0];
+            const uint8_t version   = static_cast<uint8_t>(ver_flags & 0x07u);
+            const uint8_t flags     = static_cast<uint8_t>((ver_flags >> 3) & 0x1Fu);
+            if (version != 1u && version != 2u) break;
+            if ((flags & 0x04u) == 0u) break; // UNW_FLAG_CHAININFO
+
+            const uint32_t code_count = ui[2];
+            const uint32_t chain_off  = 4u + (((code_count + 1u) & ~1u) * 2u);
+            if (cur_unwind > size_of_image || chain_off > size_of_image - cur_unwind) break;
+            const uint32_t rf_rva = cur_unwind + chain_off;
+            if (size_of_image - rf_rva < sizeof(RUNTIME_FUNCTION)) break;
+
+            const auto* rf = reinterpret_cast<const RUNTIME_FUNCTION*>(mod_base + rf_rva);
+            if (rf->EndAddress <= rf->BeginAddress || rf->EndAddress > size_of_image) break;
+            if (rf->BeginAddress == cur_begin && rf->UnwindData == cur_unwind) break;
+            cur_begin  = rf->BeginAddress;
+            cur_unwind = rf->UnwindData;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return cur_begin;
+    }
+    return cur_begin;
 }
+
+bool QueryMappedPePdataForTarget(uintptr_t target_addr, MappedPePdataInfo& out) noexcept {
+    out = {};
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(reinterpret_cast<const void*>(target_addr), &mbi, sizeof(mbi))) {
+        return false;
+    }
+    if (mbi.State != MEM_COMMIT || mbi.Type != MEM_IMAGE || !mbi.AllocationBase) {
+        return false;
+    }
+    const uintptr_t mod_base = reinterpret_cast<uintptr_t>(mbi.AllocationBase);
+    if (target_addr < mod_base) return false;
+
+    __try {
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(mod_base);
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0) return false;
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(
+            mod_base + static_cast<size_t>(dos->e_lfanew));
+        if (nt->Signature != IMAGE_NT_SIGNATURE ||
+            nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+            return false;
+        }
+        const uint32_t img_sz = nt->OptionalHeader.SizeOfImage;
+        const uintptr_t diff  = target_addr - mod_base;
+        if (img_sz == 0u || diff >= img_sz) return false;
+        const uint32_t target_rva = static_cast<uint32_t>(diff);
+
+        const auto& exc = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
+        if (!exc.VirtualAddress || exc.Size < sizeof(RUNTIME_FUNCTION) ||
+            exc.VirtualAddress >= img_sz || exc.Size > img_sz - exc.VirtualAddress) {
+            return false;
+        }
+
+        const auto* pdata = reinterpret_cast<const RUNTIME_FUNCTION*>(mod_base + exc.VirtualAddress);
+        const size_t cnt  = exc.Size / sizeof(RUNTIME_FUNCTION);
+
+        out.mod_base      = mod_base;
+        out.size_of_image = img_sz;
+        out.pdata         = pdata;
+        out.pdata_count   = cnt;
+        out.valid         = true;
+
+        // Binary search sorted .pdata entries for target_rva.
+        size_t lo = 0u;
+        size_t hi = cnt;
+        while (lo < hi) {
+            const size_t mid = lo + ((hi - lo) >> 1);
+            if (pdata[mid].EndAddress <= target_rva) {
+                lo = mid + 1u;
+            } else {
+                hi = mid;
+            }
+        }
+        if (lo < cnt && pdata[lo].BeginAddress <= target_rva && target_rva < pdata[lo].EndAddress) {
+            const uint32_t pbegin = ResolvePdataPrimaryBeginSafe(
+                mod_base, img_sz, pdata[lo].BeginAddress, pdata[lo].UnwindData);
+            if (pbegin == target_rva && pdata[lo].BeginAddress == target_rva) {
+                out.primary_begin = pdata[lo].BeginAddress;
+                out.primary_end   = pdata[lo].EndAddress;
+                out.has_primary   = true;
+            }
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out = {};
+        return false;
+    }
+}
+
+bool HasPrologueCallTear(const uint8_t* patch_bytes, size_t patch_len) noexcept {
+    size_t off = 0u;
+    while (off < patch_len) {
+        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(patch_bytes + off, patch_len - off);
+        if (ins.len == 0u || off + ins.len > patch_len) return true;
+        if (ins.is_direct_call_rel32) {
+            if (off == 0u && patch_len > 5u) return true;
+            if (off + ins.len < patch_len) return true;
+        }
+        off += ins.len;
+    }
+    return false;
+}
+
+bool ColdChunksHaveInboundBranch(const MappedPePdataInfo& pe_info,
+                                 uint32_t patch_beg_rva,
+                                 size_t patch_len,
+                                 uint8_t* stack_scratch,
+                                 size_t stack_scratch_cap) noexcept {
+    if (!pe_info.valid || !pe_info.has_primary || !pe_info.pdata || pe_info.pdata_count == 0u) {
+        return false;
+    }
+    const int64_t pbeg = static_cast<int64_t>(patch_beg_rva);
+    const int64_t pend = pbeg + static_cast<int64_t>(patch_len);
+
+    VirtualAllocScratch dyn_scratch;
+    for (size_t i = 0; i < pe_info.pdata_count; ++i) {
+        RUNTIME_FUNCTION rf{};
+        if (!SafeReadBytes(reinterpret_cast<uintptr_t>(&pe_info.pdata[i]), &rf, sizeof(rf))) {
+            continue;
+        }
+        if (rf.BeginAddress == 0u || rf.EndAddress <= rf.BeginAddress || rf.EndAddress > pe_info.size_of_image) {
+            continue;
+        }
+        if (rf.BeginAddress == pe_info.primary_begin) {
+            continue; // Primary chunk was already checked.
+        }
+        // Quick filter: only entries with chained unwind info can belong to primary_begin.
+        bool maybe_chained = (rf.UnwindData & 1u) != 0u;
+        if (!maybe_chained) {
+            if (rf.UnwindData >= pe_info.size_of_image) continue;
+            uint8_t ver_flags = 0u;
+            if (!SafeReadBytes(pe_info.mod_base + rf.UnwindData, &ver_flags, 1u)) continue;
+            if ((((ver_flags >> 3) & 0x1Fu) & 0x04u) != 0u) {
+                maybe_chained = true;
+            }
+        }
+        if (!maybe_chained) continue;
+
+        const uint32_t root_begin = ResolvePdataPrimaryBeginSafe(
+            pe_info.mod_base, pe_info.size_of_image, rf.BeginAddress, rf.UnwindData);
+        if (root_begin != pe_info.primary_begin) continue;
+
+        size_t span = static_cast<size_t>(rf.EndAddress - rf.BeginAddress);
+        if (span > 65536u) span = 65536u;
+        uint8_t* code = stack_scratch;
+        if (span > stack_scratch_cap) {
+            if (dyn_scratch.size < span && !dyn_scratch.Alloc(span)) {
+                return true; // Fail-closed if unable to verify cold chunk
+            }
+            code = dyn_scratch.ptr;
+        }
+        if (!SafeReadBytes(pe_info.mod_base + rf.BeginAddress, code, span)) {
+            return true; // Fail-closed on unreadable cold chunk
+        }
+
+        size_t coff = 0u;
+        while (coff < span) {
+            const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(code + coff, span - coff);
+            if (ins.len == 0u) {
+                ++coff;
+                continue;
+            }
+            if (ins.is_rel8_branch && ins.imm_size == 1u && coff + ins.imm_off < span) {
+                const int8_t rel8 = static_cast<int8_t>(code[coff + ins.imm_off]);
+                const int64_t tgt = static_cast<int64_t>(rf.BeginAddress) +
+                                    static_cast<int64_t>(coff) + ins.len + rel8;
+                if (tgt > pbeg && tgt < pend) return true;
+            } else if (ins.is_direct_call_rel32 || ins.is_direct_jmp_rel32 || ins.is_jcc_rel32) {
+                const int64_t tgt = static_cast<int64_t>(rf.BeginAddress) +
+                                    static_cast<int64_t>(coff) + ins.len + ins.rel32;
+                if (tgt > pbeg && tgt < pend) return true;
+            }
+            coff += ins.len;
+        }
+    }
+    return false;
+}
+
+bool InstallInlineAutoInternal(const char* name,
+                               uintptr_t orig_entry_addr,
+                               uintptr_t patch_addr,
+                               size_t near_len,
+                               size_t abs_len,
+                               void* detour_fn,
+                               void** out_orig,
+                               bool* out_used_near5,
+                               bool pinned_permanent) {
+    if (out_used_near5) *out_used_near5 = false;
+    if (!patch_addr || !detour_fn || !out_orig) return false;
+    EnsureOsApisResolved();
+    RegistryLockGuard lock;
+    if (g_hook_count >= kMaxHooks) return false;
+
+    if (!SealNearPoolLocked()) return false;
+
+    const size_t probe_len = (near_len >= 5 && near_len <= 28) ? near_len : abs_len;
+    if (probe_len < 5 || probe_len > 32) return false;
+
+    const size_t max_possible_len = (abs_len > near_len) ? abs_len : near_len;
+    bool committed_ok = false;
+    {
+        SuspendedThreads local_guard;
+        if (g_in_batch) {
+            if (!g_batch_guard.EnsureRipNotInRange(patch_addr, max_possible_len)) return false;
+        } else {
+            if (!local_guard.SuspendOthers(patch_addr, max_possible_len)) return false;
+            if (!local_guard.EnsureRipNotInRange(patch_addr, max_possible_len)) return false;
+        }
+
+        // +4 for leading ENDBR64 in trampoline + 32 slack
+        const size_t tramp_cap = max_possible_len + 36u;
+        bool is_near = false;
+        auto* stub = reinterpret_cast<unsigned char*>(
+            AllocCodeInternal(patch_addr, 16u + tramp_cap, true, &is_near, true));
+        if (!stub) {
+            SealNearPoolLocked();
+            return false;
+        }
+
+        const bool use_near5 = is_near && (near_len >= 5 && near_len <= 28) &&
+                               FitsRel32(patch_addr + 5, reinterpret_cast<uintptr_t>(stub));
+        const size_t actual_len = use_near5 ? near_len : abs_len;
+        if (use_near5) {
+            if (actual_len < 5 || actual_len > 28) { SealNearPoolLocked(); return false; }
+        } else {
+            if (actual_len < 14 || actual_len > 32) { SealNearPoolLocked(); return false; }
+        }
+
+        unsigned char orig_bytes[32]{};
+        if (!SafeReadBytes(patch_addr, orig_bytes, actual_len)) {
+            SealNearPoolLocked();
+            return false;
+        }
+
+        unsigned char* tramp = nullptr;
+        if (use_near5) {
+            WriteAbsJmp64(stub, reinterpret_cast<uint64_t>(detour_fn));
+            tramp = stub + 16;
+        } else {
+            tramp = stub;
+        }
+        if (!RelocatePrologueToTrampoline(patch_addr, orig_bytes, actual_len, tramp, tramp_cap)) {
+            SealNearPoolLocked();
+            return false;
+        }
+
+        if (!SealNearPoolLocked()) return false;
+
+        *out_orig = tramp;
+        MemoryBarrier();
+
+        auto* target = reinterpret_cast<unsigned char*>(patch_addr);
+        DWORD old_prot = 0;
+        if (!VirtualProtect(target, actual_len, PAGE_EXECUTE_READWRITE, &old_prot)) {
+            *out_orig = nullptr;
+            return false;
+        }
+
+        unsigned char patch[32]{};
+        if (use_near5) {
+            WriteRel32Jmp(patch, patch_addr, reinterpret_cast<uintptr_t>(stub));
+            for (size_t i = 5; i < actual_len; ++i) patch[i] = 0x90;
+        } else {
+            WriteAbsJmp64(patch, reinterpret_cast<uint64_t>(detour_fn));
+            for (size_t i = 14; i < actual_len; ++i) patch[i] = 0x90;
+        }
+        WritePatchedBytes(target, patch, actual_len);
+
+        DWORD tmp = 0;
+        VirtualProtect(target, actual_len, old_prot, &tmp);
+        FlushInstructionCache(GetCurrentProcess(), target, actual_len);
+
+        HookRecord& rec = AllocHookRecordLocked(orig_entry_addr);
+        rec.name             = name;
+        rec.kind             = use_near5 ? HookKind::InlineNear5 : HookKind::InlineAbs14;
+        rec.target_addr      = patch_addr;
+        rec.trampoline       = tramp;
+        rec.patch_len        = actual_len;
+        memcpy(rec.orig_bytes, orig_bytes, actual_len);
+        rec.active           = true;
+        rec.pinned_permanent = pinned_permanent;
+        if (out_used_near5) *out_used_near5 = use_near5;
+        committed_ok = true;
+    }
+
+    if (!g_in_batch) {
+        RegisterPendingUnwindTablesLocked();
+    }
+    return committed_ok;
+}
+
+} // namespace
 
 bool SafeReadBytes(uintptr_t addr, void* out, size_t len) {
     if (!addr || !out || len == 0) return false;
@@ -490,40 +1058,61 @@ bool SafeReadBytes(uintptr_t addr, void* out, size_t len) {
 }
 
 bool InitNearPool(uintptr_t anchor_addr) {
-    EnsureVirtualAlloc2Resolved();
+    EnsureOsApisResolved();
     RegistryLockGuard lock;
     for (size_t i = 0; i < g_chunk_count; ++i) {
         if (g_chunks[i].is_near && FitsRel32(anchor_addr + 5, reinterpret_cast<uintptr_t>(g_chunks[i].base))) {
+            if (!g_in_batch) RegisterPendingUnwindTablesLocked();
             return true;
         }
     }
-    return AddPoolChunk(anchor_addr, false) != nullptr;
+    return AddPoolChunk(anchor_addr, false, g_in_batch) != nullptr;
 }
 
 void* AllocNearStub(size_t bytes) {
-    EnsureVirtualAlloc2Resolved();
+    EnsureOsApisResolved();
     RegistryLockGuard lock;
     uintptr_t anchor = (g_chunk_count > 0) ? g_chunks[0].anchor : 0;
-    return AllocCodeInternal(anchor, bytes, g_in_batch, nullptr);
+    return AllocCodeInternal(anchor, bytes, g_in_batch, nullptr, true);
 }
 
 void* AllocNearStubForAnchor(uintptr_t anchor_addr, size_t bytes, bool* out_is_near) {
-    EnsureVirtualAlloc2Resolved();
+    EnsureOsApisResolved();
     RegistryLockGuard lock;
-    return AllocCodeInternal(anchor_addr, bytes, g_in_batch, out_is_near);
+    return AllocCodeInternal(anchor_addr, bytes, g_in_batch, out_is_near, true);
 }
 
 bool SealNearPool() {
     RegistryLockGuard lock;
-    return SealNearPoolLocked();
+    const bool ok = SealNearPoolLocked();
+    if (!g_in_batch) {
+        RegisterPendingUnwindTablesLocked();
+    }
+    return ok;
+}
+
+void ShutdownNearPool(bool process_terminating) {
+    if (process_terminating) return;
+    EnsureOsApisResolved();
+    RegistryLockGuard lock;
+    if (!g_pRtlDeleteGrowableFunctionTable) return;
+    for (size_t i = 0; i < g_chunk_count; ++i) {
+        PoolChunk& c = g_chunks[i];
+        if (c.unwind_registered && c.unwind_table) {
+            g_pRtlDeleteGrowableFunctionTable(c.unwind_table);
+            c.unwind_table      = nullptr;
+            c.unwind_registered = false;
+        }
+    }
 }
 
 void BeginHookBatch() {
-    EnsureVirtualAlloc2Resolved();
+    EnsureOsApisResolved();
     RegistryLockGuard lock;
     if (g_in_batch) return;
-    g_batch_guard.SuspendOthers(0, 0);
-    g_in_batch = true;
+    if (g_batch_guard.SuspendOthers(0, 0)) {
+        g_in_batch = true;
+    }
 }
 
 void EndHookBatch() {
@@ -532,6 +1121,7 @@ void EndHookBatch() {
     SealNearPoolLocked();
     g_batch_guard.ResumeAll();
     g_in_batch = false;
+    RegisterPendingUnwindTablesLocked();
 }
 
 bool InstallRawNear5Jump(const char* name,
@@ -540,46 +1130,65 @@ bool InstallRawNear5Jump(const char* name,
                          size_t len,
                          void* stub_target) {
     if (!target_addr || !expected || len < 5 || len > 24 || !stub_target) return false;
-    EnsureVirtualAlloc2Resolved();
+    EnsureOsApisResolved();
     RegistryLockGuard lock;
     if (g_hook_count >= kMaxHooks) return false;
 
     unsigned char cur_bytes[32]{};
     if (!SafeReadBytes(target_addr, cur_bytes, len) || memcmp(cur_bytes, expected, len) != 0) return false;
-    auto* target = reinterpret_cast<unsigned char*>(target_addr);
-    if (!FitsRel32(target_addr + 5, reinterpret_cast<uintptr_t>(stub_target))) return false;
+
+    const size_t cet_off = sig_x64::ResolveCetSafePatchOffset(cur_bytes, len);
+    if (cet_off > 0u && len < cet_off + 5u) return false;
+    const uintptr_t patch_addr = target_addr + cet_off;
+    const size_t    patch_len  = len - cet_off;
+    const unsigned char* patch_cur = cur_bytes + cet_off;
+
+    {
+        const sig_x64::InsnInfo first_ins = sig_x64::DecodeInsn(patch_cur, patch_len);
+        if (first_ins.len > 0 && first_ins.is_direct_call_rel32 && patch_len > first_ins.len) {
+            return false;
+        }
+    }
+    auto* target = reinterpret_cast<unsigned char*>(patch_addr);
+    if (!FitsRel32(patch_addr + 5, reinterpret_cast<uintptr_t>(stub_target))) return false;
 
     if (!SealNearPoolLocked()) return false;
 
-    SuspendedThreads local_guard;
-    if (g_in_batch) {
-        if (!g_batch_guard.EnsureRipNotInRange(target_addr, len)) return false;
-    } else {
-        local_guard.SuspendOthers(target_addr, len);
-        if (!local_guard.EnsureRipNotInRange(target_addr, len)) return false;
+    {
+        SuspendedThreads local_guard;
+        if (g_in_batch) {
+            if (!g_batch_guard.EnsureRipNotInRange(patch_addr, patch_len)) return false;
+        } else {
+            if (!local_guard.SuspendOthers(patch_addr, patch_len)) return false;
+            if (!local_guard.EnsureRipNotInRange(patch_addr, patch_len)) return false;
+        }
+
+        DWORD old_prot = 0;
+        if (!VirtualProtect(target, patch_len, PAGE_EXECUTE_READWRITE, &old_prot)) return false;
+
+        unsigned char patch[32]{};
+        WriteRel32Jmp(patch, patch_addr, reinterpret_cast<uintptr_t>(stub_target));
+        for (size_t i = 5; i < patch_len; ++i) patch[i] = 0x90;
+        WritePatchedBytes(target, patch, patch_len);
+
+        DWORD tmp = 0;
+        VirtualProtect(target, patch_len, old_prot, &tmp);
+        FlushInstructionCache(GetCurrentProcess(), target, patch_len);
+
+        HookRecord& rec = AllocHookRecordLocked(target_addr);
+        rec.name             = name;
+        rec.kind             = HookKind::InlineNear5;
+        rec.target_addr      = patch_addr;
+        rec.trampoline       = stub_target;
+        rec.patch_len        = patch_len;
+        memcpy(rec.orig_bytes, expected + cet_off, patch_len);
+        rec.active           = true;
+        rec.pinned_permanent = false;
     }
 
-    DWORD old_prot = 0;
-    if (!VirtualProtect(target, len, PAGE_EXECUTE_READWRITE, &old_prot)) return false;
-
-    unsigned char patch[32]{};
-    WriteRel32Jmp(patch, target_addr, reinterpret_cast<uintptr_t>(stub_target));
-    for (size_t i = 5; i < len; ++i) patch[i] = 0x90;
-    WritePatchedBytes(target, patch, len);
-
-    DWORD tmp = 0;
-    VirtualProtect(target, len, old_prot, &tmp);
-    FlushInstructionCache(GetCurrentProcess(), target, len);
-
-    HookRecord& rec = AllocHookRecordLocked();
-    rec.name             = name;
-    rec.kind             = HookKind::InlineNear5;
-    rec.target_addr      = target_addr;
-    rec.trampoline       = stub_target;
-    rec.patch_len        = len;
-    memcpy(rec.orig_bytes, expected, len);
-    rec.active           = true;
-    rec.pinned_permanent = false;
+    if (!g_in_batch) {
+        RegisterPendingUnwindTablesLocked();
+    }
     return true;
 }
 
@@ -629,7 +1238,7 @@ bool InstallPtrSlotPatch(const char* name,
     DWORD tmp = 0;
     VirtualProtect(reinterpret_cast<void*>(slot_addr), sizeof(void*), old_prot, &tmp);
 
-    HookRecord& rec = AllocHookRecordLocked();
+    HookRecord& rec = AllocHookRecordLocked(slot_addr);
     rec.name             = name;
     rec.kind             = HookKind::PtrSlot;
     rec.target_addr      = slot_addr;
@@ -638,6 +1247,32 @@ bool InstallPtrSlotPatch(const char* name,
     rec.active           = true;
     rec.pinned_permanent = pinned_permanent;
     return true;
+}
+
+bool SwapPtrSlotLocked(uintptr_t slot_addr,
+                       void* new_ptr,
+                       void* expected_cur,
+                       void** out_prev) noexcept {
+    if (!slot_addr || !new_ptr) return false;
+    RegistryLockGuard lock;
+    DWORD old_prot = 0;
+    if (!VirtualProtect(reinterpret_cast<void*>(slot_addr), sizeof(void*), PAGE_READWRITE, &old_prot)) {
+        return false;
+    }
+    auto* slot = reinterpret_cast<void* volatile*>(slot_addr);
+    void* prev = nullptr;
+    bool swapped = false;
+    if (expected_cur != nullptr) {
+        prev = InterlockedCompareExchangePointer(slot, new_ptr, expected_cur);
+        swapped = (prev == expected_cur);
+    } else {
+        prev = InterlockedExchangePointer(slot, new_ptr);
+        swapped = true;
+    }
+    DWORD tmp = 0;
+    VirtualProtect(reinterpret_cast<void*>(slot_addr), sizeof(void*), old_prot, &tmp);
+    if (out_prev) *out_prev = prev;
+    return swapped;
 }
 
 bool InstallVTableHook(const char* name,
@@ -699,69 +1334,86 @@ bool InstallHookNear5(const char* name,
                       void** out_orig) {
     if (!target_addr || !expected_full || !detour_fn || !out_orig) return false;
     if (near_len < 5 || near_len > 28 || verify_len < near_len || verify_len > 32) return false;
-    EnsureVirtualAlloc2Resolved();
+    EnsureOsApisResolved();
     RegistryLockGuard lock;
     if (g_hook_count >= kMaxHooks) return false;
 
     unsigned char cur_bytes[32]{};
     if (!SafeReadBytes(target_addr, cur_bytes, verify_len) || memcmp(cur_bytes, expected_full, verify_len) != 0) return false;
-    auto* target = reinterpret_cast<unsigned char*>(target_addr);
+
+    // Intel CET ENDBR64 preservation: shift patch site past leading F3 0F 1E FA.
+    const size_t cet_off = sig_x64::ResolveCetSafePatchOffset(cur_bytes, near_len);
+    if (cet_off > 0u && near_len < cet_off + 5u) return false;
+    const uintptr_t patch_addr      = target_addr + cet_off;
+    const size_t    actual_near_len = near_len - cet_off;
+    const unsigned char* patch_cur  = cur_bytes + cet_off;
+    auto* target = reinterpret_cast<unsigned char*>(patch_addr);
 
     if (!SealNearPoolLocked()) return false;
 
-    SuspendedThreads local_guard;
-    if (g_in_batch) {
-        if (!g_batch_guard.EnsureRipNotInRange(target_addr, near_len)) return false;
-    } else {
-        local_guard.SuspendOthers(target_addr, near_len);
-        if (!local_guard.EnsureRipNotInRange(target_addr, near_len)) return false;
+    bool committed_ok = false;
+    {
+        SuspendedThreads local_guard;
+        if (g_in_batch) {
+            if (!g_batch_guard.EnsureRipNotInRange(patch_addr, actual_near_len)) return false;
+        } else {
+            if (!local_guard.SuspendOthers(patch_addr, actual_near_len)) return false;
+            if (!local_guard.EnsureRipNotInRange(patch_addr, actual_near_len)) return false;
+        }
+
+        // +4 for leading ENDBR64 in trampoline + 32 slack; allow_far_fallback=false avoids leaking 64KB far chunks!
+        const size_t tramp_cap = actual_near_len + 36u;
+        bool is_near = false;
+        auto* relay = reinterpret_cast<unsigned char*>(
+            AllocCodeInternal(patch_addr, 16u + tramp_cap, true, &is_near, false));
+        if (!relay || !is_near || !FitsRel32(patch_addr + 5, reinterpret_cast<uintptr_t>(relay))) {
+            SealNearPoolLocked();
+            return false;
+        }
+
+        auto* tramp = relay + 16;
+        WriteAbsJmp64(relay, reinterpret_cast<uint64_t>(detour_fn));
+        if (!RelocatePrologueToTrampoline(patch_addr, patch_cur, actual_near_len, tramp, tramp_cap)) {
+            SealNearPoolLocked();
+            return false;
+        }
+
+        if (!SealNearPoolLocked()) return false;
+
+        *out_orig = tramp;
+        MemoryBarrier();
+
+        DWORD old_prot = 0;
+        if (!VirtualProtect(target, actual_near_len, PAGE_EXECUTE_READWRITE, &old_prot)) {
+            *out_orig = nullptr;
+            return false;
+        }
+
+        unsigned char patch[32]{};
+        WriteRel32Jmp(patch, patch_addr, reinterpret_cast<uintptr_t>(relay));
+        for (size_t i = 5; i < actual_near_len; ++i) patch[i] = 0x90;
+        WritePatchedBytes(target, patch, actual_near_len);
+
+        DWORD tmp = 0;
+        VirtualProtect(target, actual_near_len, old_prot, &tmp);
+        FlushInstructionCache(GetCurrentProcess(), target, actual_near_len);
+
+        HookRecord& rec = AllocHookRecordLocked(target_addr);
+        rec.name             = name;
+        rec.kind             = HookKind::InlineNear5;
+        rec.target_addr      = patch_addr;
+        rec.trampoline       = tramp;
+        rec.patch_len        = actual_near_len;
+        memcpy(rec.orig_bytes, expected_full + cet_off, actual_near_len);
+        rec.active           = true;
+        rec.pinned_permanent = false;
+        committed_ok = true;
     }
 
-    const size_t tramp_cap = near_len + 32;
-    bool is_near = false;
-    auto* relay = reinterpret_cast<unsigned char*>(AllocCodeInternal(target_addr, 16 + tramp_cap, true, &is_near));
-    if (!relay || !is_near || !FitsRel32(target_addr + 5, reinterpret_cast<uintptr_t>(relay))) {
-        SealNearPoolLocked();
-        return false;
+    if (!g_in_batch) {
+        RegisterPendingUnwindTablesLocked();
     }
-
-    auto* tramp = relay + 16;
-    WriteAbsJmp64(relay, reinterpret_cast<uint64_t>(detour_fn));
-    if (!RelocatePrologueToTrampoline(target_addr, cur_bytes, near_len, tramp, tramp_cap)) {
-        SealNearPoolLocked();
-        return false;
-    }
-
-    if (!SealNearPoolLocked()) return false;
-
-    *out_orig = tramp;
-    MemoryBarrier();
-
-    DWORD old_prot = 0;
-    if (!VirtualProtect(target, near_len, PAGE_EXECUTE_READWRITE, &old_prot)) {
-        *out_orig = nullptr;
-        return false;
-    }
-
-    unsigned char patch[32]{};
-    WriteRel32Jmp(patch, target_addr, reinterpret_cast<uintptr_t>(relay));
-    for (size_t i = 5; i < near_len; ++i) patch[i] = 0x90;
-    WritePatchedBytes(target, patch, near_len);
-
-    DWORD tmp = 0;
-    VirtualProtect(target, near_len, old_prot, &tmp);
-    FlushInstructionCache(GetCurrentProcess(), target, near_len);
-
-    HookRecord& rec = AllocHookRecordLocked();
-    rec.name             = name;
-    rec.kind             = HookKind::InlineNear5;
-    rec.target_addr      = target_addr;
-    rec.trampoline       = tramp;
-    rec.patch_len        = near_len;
-    memcpy(rec.orig_bytes, expected_full, near_len);
-    rec.active           = true;
-    rec.pinned_permanent = false;
-    return true;
+    return committed_ok;
 }
 
 bool InstallHook(const char* name,
@@ -790,7 +1442,7 @@ bool InstallCodeBytesPatch(const char* name,
     if (g_in_batch) {
         if (!g_batch_guard.EnsureRipNotInRange(target_addr, len)) return false;
     } else {
-        local_guard.SuspendOthers(target_addr, len);
+        if (!local_guard.SuspendOthers(target_addr, len)) return false;
         if (!local_guard.EnsureRipNotInRange(target_addr, len)) return false;
     }
 
@@ -804,7 +1456,7 @@ bool InstallCodeBytesPatch(const char* name,
     VirtualProtect(target, len, old_prot, &tmp);
     FlushInstructionCache(GetCurrentProcess(), target, len);
 
-    HookRecord& rec = AllocHookRecordLocked();
+    HookRecord& rec = AllocHookRecordLocked(target_addr);
     rec.name             = name;
     rec.kind             = HookKind::CodeBytes;
     rec.target_addr      = target_addr;
@@ -826,97 +1478,120 @@ bool InstallInlineAuto(const char* name,
                        bool pinned_permanent) {
     if (out_used_near5) *out_used_near5 = false;
     if (!target_addr || !detour_fn || !out_orig) return false;
-    EnsureVirtualAlloc2Resolved();
-    RegistryLockGuard lock;
-    if (g_hook_count >= kMaxHooks) return false;
 
-    if (!SealNearPoolLocked()) return false;
-
-    const size_t probe_len = (near_len >= 5 && near_len <= 28) ? near_len : abs_len;
-    if (probe_len < 5 || probe_len > 32) return false;
-
-    SuspendedThreads local_guard;
-    const size_t max_possible_len = (abs_len > near_len) ? abs_len : near_len;
-    if (g_in_batch) {
-        if (!g_batch_guard.EnsureRipNotInRange(target_addr, max_possible_len)) return false;
-    } else {
-        local_guard.SuspendOthers(target_addr, max_possible_len);
-        if (!local_guard.EnsureRipNotInRange(target_addr, max_possible_len)) return false;
+    // Detect leading Intel CET ENDBR64 (F3 0F 1E FA) and shift patch site to target_addr + 4.
+    uint8_t hdr[4]{};
+    uintptr_t patch_addr = target_addr;
+    if (SafeReadBytes(target_addr, hdr, sizeof(hdr))) {
+        const size_t cet_off = sig_x64::ResolveCetSafePatchOffset(hdr, sizeof(hdr));
+        if (cet_off > 0u) {
+            patch_addr = target_addr + cet_off;
+            uint8_t post_bytes[32]{};
+            const bool post_ok = SafeReadBytes(patch_addr, post_bytes, sizeof(post_bytes));
+            if (near_len > 0u) {
+                if (near_len >= cet_off + 5u) {
+                    near_len -= cet_off;
+                } else {
+                    near_len = post_ok ? sig_x64::AutoComputeRelocatableLen(post_bytes, sizeof(post_bytes), 5u) : 0u;
+                }
+            }
+            if (abs_len > 0u) {
+                if (abs_len >= cet_off + 14u) {
+                    abs_len -= cet_off;
+                } else {
+                    abs_len = post_ok ? sig_x64::AutoComputeRelocatableLen(post_bytes, sizeof(post_bytes), 14u) : 0u;
+                }
+            }
+        }
     }
 
-    const size_t tramp_cap = max_possible_len + 32;
-    bool is_near = false;
-    auto* stub = reinterpret_cast<unsigned char*>(
-        AllocCodeInternal(target_addr, 16 + tramp_cap, true, &is_near));
-    if (!stub) {
-        SealNearPoolLocked();
+    return InstallInlineAutoInternal(name, target_addr, patch_addr, near_len, abs_len,
+                                     detour_fn, out_orig, out_used_near5, pinned_permanent);
+}
+
+bool InstallInlineVerified(const char* name,
+                           uintptr_t target_addr,
+                           size_t fn_size,
+                           bool allow_relocatable,
+                           void* detour_fn,
+                           void** out_orig,
+                           bool* out_used_near5,
+                           bool pinned_permanent) {
+    if (out_used_near5) *out_used_near5 = false;
+    if (!target_addr || !detour_fn || !out_orig) return false;
+
+    // Zero-heap, zero-loader-lock PE64 .pdata probe (resolves exact primary span & PGO cold chunks).
+    MappedPePdataInfo pe_info{};
+    QueryMappedPePdataForTarget(target_addr, pe_info);
+
+    size_t read_len = fn_size;
+    if (read_len == 0u) {
+        if (pe_info.valid && pe_info.has_primary && pe_info.primary_end > pe_info.primary_begin) {
+            read_len = static_cast<size_t>(pe_info.primary_end - pe_info.primary_begin);
+        } else {
+            read_len = 256u;
+        }
+    }
+    if (read_len > 65536u) read_len = 65536u;
+
+    // Zero CRT heap contact: stack buffer up to 4096 B, direct kernel VirtualAlloc RAII guard above 4096 B.
+    uint8_t stack_buf[4096]{};
+    VirtualAllocScratch dyn_buf;
+    uint8_t* bytes = stack_buf;
+    if (read_len > sizeof(stack_buf)) {
+        if (!dyn_buf.Alloc(read_len)) return false;
+        bytes = dyn_buf.ptr;
+    }
+
+    if (!SafeReadBytes(target_addr, bytes, read_len)) {
+        if (fn_size != 0u) return false;
+        const size_t page_rem = 4096u - static_cast<size_t>(target_addr & 4095u);
+        if (page_rem < 5u || page_rem >= read_len) return false;
+        read_len = page_rem;
+        if (!SafeReadBytes(target_addr, bytes, read_len)) return false;
+    }
+
+    // Shift past leading Intel CET ENDBR64 (F3 0F 1E FA) / ENDBR32 if present.
+    const size_t cet_off = sig_x64::ResolveCetSafePatchOffset(bytes, read_len);
+    if (read_len <= cet_off || (read_len - cet_off) < 5u) return false;
+
+    const uintptr_t patch_addr = target_addr + cet_off;
+    const uint8_t*  eff_bytes  = bytes + cet_off;
+    const size_t    eff_len    = read_len - cet_off;
+    const uint32_t  patch_rva  = (pe_info.valid && pe_info.has_primary)
+                                     ? static_cast<uint32_t>(pe_info.primary_begin + cet_off)
+                                     : 0u;
+
+    uint8_t cold_scratch[2048]{};
+
+    size_t near_len = 0u;
+    if (sig_x64::VerifySafeProloguePatch(eff_bytes, eff_len, 5u, allow_relocatable, near_len)) {
+        if (HasPrologueCallTear(eff_bytes, near_len) ||
+            (pe_info.has_primary &&
+             ColdChunksHaveInboundBranch(pe_info, patch_rva, near_len, cold_scratch, sizeof(cold_scratch)))) {
+            near_len = 0u;
+        }
+    } else {
+        near_len = 0u;
+    }
+
+    size_t abs_len = 0u;
+    if (sig_x64::VerifySafeProloguePatch(eff_bytes, eff_len, 14u, allow_relocatable, abs_len)) {
+        if (HasPrologueCallTear(eff_bytes, abs_len) ||
+            (pe_info.has_primary &&
+             ColdChunksHaveInboundBranch(pe_info, patch_rva, abs_len, cold_scratch, sizeof(cold_scratch)))) {
+            abs_len = 0u;
+        }
+    } else {
+        abs_len = 0u;
+    }
+
+    if (near_len == 0u && abs_len == 0u) {
         return false;
     }
 
-    const bool use_near5 = is_near && (near_len >= 5 && near_len <= 28) &&
-                           FitsRel32(target_addr + 5, reinterpret_cast<uintptr_t>(stub));
-    const size_t actual_len = use_near5 ? near_len : abs_len;
-    if (use_near5) {
-        if (actual_len < 5 || actual_len > 28) { SealNearPoolLocked(); return false; }
-    } else {
-        if (actual_len < 14 || actual_len > 32) { SealNearPoolLocked(); return false; }
-    }
-
-    unsigned char orig_bytes[32]{};
-    if (!SafeReadBytes(target_addr, orig_bytes, actual_len)) {
-        SealNearPoolLocked();
-        return false;
-    }
-
-    unsigned char* tramp = nullptr;
-    if (use_near5) {
-        WriteAbsJmp64(stub, reinterpret_cast<uint64_t>(detour_fn));
-        tramp = stub + 16;
-    } else {
-        tramp = stub;
-    }
-    if (!RelocatePrologueToTrampoline(target_addr, orig_bytes, actual_len, tramp, tramp_cap)) {
-        SealNearPoolLocked();
-        return false;
-    }
-
-    if (!SealNearPoolLocked()) return false;
-
-    *out_orig = tramp;
-    MemoryBarrier();
-
-    auto* target = reinterpret_cast<unsigned char*>(target_addr);
-    DWORD old_prot = 0;
-    if (!VirtualProtect(target, actual_len, PAGE_EXECUTE_READWRITE, &old_prot)) {
-        *out_orig = nullptr;
-        return false;
-    }
-
-    unsigned char patch[32]{};
-    if (use_near5) {
-        WriteRel32Jmp(patch, target_addr, reinterpret_cast<uintptr_t>(stub));
-        for (size_t i = 5; i < actual_len; ++i) patch[i] = 0x90;
-    } else {
-        WriteAbsJmp64(patch, reinterpret_cast<uint64_t>(detour_fn));
-        for (size_t i = 14; i < actual_len; ++i) patch[i] = 0x90;
-    }
-    WritePatchedBytes(target, patch, actual_len);
-
-    DWORD tmp = 0;
-    VirtualProtect(target, actual_len, old_prot, &tmp);
-    FlushInstructionCache(GetCurrentProcess(), target, actual_len);
-
-    HookRecord& rec = AllocHookRecordLocked();
-    rec.name             = name;
-    rec.kind             = use_near5 ? HookKind::InlineNear5 : HookKind::InlineAbs14;
-    rec.target_addr      = target_addr;
-    rec.trampoline       = tramp;
-    rec.patch_len        = actual_len;
-    memcpy(rec.orig_bytes, orig_bytes, actual_len);
-    rec.active           = true;
-    rec.pinned_permanent = pinned_permanent;
-    if (out_used_near5) *out_used_near5 = use_near5;
-    return true;
+    return InstallInlineAutoInternal(name, target_addr, patch_addr, near_len, abs_len,
+                                     detour_fn, out_orig, out_used_near5, pinned_permanent);
 }
 
 bool UninstallPatchByTarget(uintptr_t target_addr) {
@@ -924,9 +1599,8 @@ bool UninstallPatchByTarget(uintptr_t target_addr) {
     RegistryLockGuard lock;
     for (size_t i = g_hook_count; i > 0; --i) {
         HookRecord& rec = g_hooks[i - 1];
-        if (rec.active && rec.target_addr == target_addr) {
-            RestoreRecord(rec);
-            return true;
+        if (rec.active && (rec.target_addr == target_addr || g_hook_entry_addr[i - 1] == target_addr)) {
+            return RestoreRecord(rec);
         }
     }
     return false;
@@ -941,15 +1615,29 @@ void UninstallAllHooks() {
     }
 }
 
+bool WaitForHooksQuiescent(uint32_t grace_ms) {
+    // WARNING: Must NOT be called inside DllMain!
+    FlushProcessWriteBuffers();
+    const uint32_t bounded_ms = (grace_ms > 5000u) ? 5000u : grace_ms;
+    if (bounded_ms > 0u) {
+        Sleep(bounded_ms);
+        FlushProcessWriteBuffers();
+    }
+    return true;
+}
+
 PatchTransaction::PatchTransaction(bool use_batch)
     : start_index_(0), owner_tid_(GetCurrentThreadId()), use_batch_(use_batch), committed_(false) {
-    EnsureVirtualAlloc2Resolved();
+    EnsureOsApisResolved();
     RegistryLockGuard lock;
     start_index_ = g_hook_count;
     use_batch_ = (use_batch && !g_in_batch);
     if (use_batch_) {
-        g_batch_guard.SuspendOthers(0, 0);
-        g_in_batch = true;
+        if (g_batch_guard.SuspendOthers(0, 0)) {
+            g_in_batch = true;
+        } else {
+            use_batch_ = false;
+        }
     }
 }
 
@@ -978,6 +1666,97 @@ void PatchTransaction::Rollback() {
         --g_hook_count;
     }
     committed_ = true;
+}
+
+// ---------------------------------------------------------------------------
+// RAII ShadowVTableHook (clones from orig_vtable - 1 to preserve MSVC RTTI COL)
+// ---------------------------------------------------------------------------
+
+ShadowVTableHook::~ShadowVTableHook() noexcept {
+    Detach(false);
+}
+
+bool ShadowVTableHook::Attach(void* obj_instance, size_t slot_count) noexcept {
+    if (attached_ || !obj_instance || slot_count == 0u || slot_count > 4096u) return false;
+
+    void** orig_vt = nullptr;
+    if (!SafeReadBytes(reinterpret_cast<uintptr_t>(obj_instance), &orig_vt, sizeof(orig_vt)) || !orig_vt) {
+        return false;
+    }
+
+    const size_t total_ptrs  = slot_count + 1u;
+    const size_t total_bytes = total_ptrs * sizeof(void*);
+    void* mem = VirtualAlloc(nullptr, total_bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!mem) return false;
+
+    auto** shadow_buf = reinterpret_cast<void**>(mem);
+    // Clone starting at (orig_vtable - 1) so shadow_buf[0] preserves MSVC RTTICompleteObjectLocator*.
+    const uintptr_t src_addr = reinterpret_cast<uintptr_t>(orig_vt - 1);
+    if (!SafeReadBytes(src_addr, shadow_buf, total_bytes)) {
+        // Fallback if vtable[-1] is unmapped (e.g. /GR- synthetic vtable at page start): copy slots only.
+        shadow_buf[0] = nullptr;
+        if (!SafeReadBytes(reinterpret_cast<uintptr_t>(orig_vt), shadow_buf + 1, slot_count * sizeof(void*))) {
+            VirtualFree(mem, 0, MEM_RELEASE);
+            return false;
+        }
+    }
+
+    void** new_vt = shadow_buf + 1;
+    void* prev = InterlockedCompareExchangePointer(
+        reinterpret_cast<void* volatile*>(obj_instance),
+        reinterpret_cast<void*>(new_vt),
+        reinterpret_cast<void*>(orig_vt));
+    if (prev != reinterpret_cast<void*>(orig_vt)) {
+        VirtualFree(mem, 0, MEM_RELEASE);
+        return false;
+    }
+
+    instance_     = obj_instance;
+    orig_vtable_  = orig_vt;
+    shadow_alloc_ = shadow_buf;
+    slot_count_   = slot_count;
+    attached_     = true;
+    return true;
+}
+
+bool ShadowVTableHook::HookSlot(size_t slot_index, void* detour_fn, void** out_orig) noexcept {
+    if (!attached_ || !shadow_alloc_ || !orig_vtable_ || slot_index >= slot_count_ || !detour_fn) {
+        return false;
+    }
+    void** shadow_vt = shadow_alloc_ + 1;
+    if (out_orig) *out_orig = orig_vtable_[slot_index];
+    InterlockedExchangePointer(reinterpret_cast<void* volatile*>(&shadow_vt[slot_index]), detour_fn);
+    return true;
+}
+
+bool ShadowVTableHook::UnhookSlot(size_t slot_index) noexcept {
+    if (!attached_ || !shadow_alloc_ || !orig_vtable_ || slot_index >= slot_count_) {
+        return false;
+    }
+    void** shadow_vt = shadow_alloc_ + 1;
+    InterlockedExchangePointer(reinterpret_cast<void* volatile*>(&shadow_vt[slot_index]), orig_vtable_[slot_index]);
+    return true;
+}
+
+void ShadowVTableHook::Detach(bool process_terminating) noexcept {
+    if (!attached_) return;
+    void** shadow_vt = shadow_alloc_ ? (shadow_alloc_ + 1) : nullptr;
+    bool safe_to_free = false;
+    if (!process_terminating && instance_ && orig_vtable_ && shadow_vt) {
+        void* prev = InterlockedCompareExchangePointer(
+            reinterpret_cast<void* volatile*>(instance_),
+            reinterpret_cast<void*>(orig_vtable_),
+            reinterpret_cast<void*>(shadow_vt));
+        safe_to_free = (prev == reinterpret_cast<void*>(shadow_vt));
+    }
+    if (safe_to_free && shadow_alloc_) {
+        VirtualFree(shadow_alloc_, 0, MEM_RELEASE);
+    }
+    instance_     = nullptr;
+    orig_vtable_  = nullptr;
+    shadow_alloc_ = nullptr;
+    slot_count_   = 0;
+    attached_     = false;
 }
 
 HookStats GetHookStats() {
@@ -1032,7 +1811,7 @@ uint32_t GetNearPoolProtectionForTest() {
 }
 
 bool ProbeNearPoolWxForAnchor(uintptr_t anchor_addr, bool* out_is_near) {
-    EnsureVirtualAlloc2Resolved();
+    EnsureOsApisResolved();
     if (out_is_near) *out_is_near = false;
     unsigned char* p = AllocNearRwRegion(anchor_addr, 4096);
     bool is_near = (p != nullptr);
@@ -1046,6 +1825,102 @@ bool ProbeNearPoolWxForAnchor(uintptr_t anchor_addr, bool* out_is_near) {
     VirtualFree(p, 0, MEM_RELEASE);
     if (out_is_near) *out_is_near = is_near;
     return wx_ok;
+}
+
+uintptr_t ResolveIatSlotSafe(uintptr_t module_base,
+                             const char* dll_name_ci,
+                             const char* func_name) {
+    if (!module_base || !dll_name_ci || !func_name) return 0u;
+    __try {
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(module_base);
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0) return 0u;
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(
+            module_base + static_cast<size_t>(dos->e_lfanew));
+        if (nt->Signature != IMAGE_NT_SIGNATURE ||
+            nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+            return 0u;
+        }
+        const auto& imp_dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+        if (!imp_dir.VirtualAddress || imp_dir.Size < sizeof(IMAGE_IMPORT_DESCRIPTOR)) return 0u;
+
+        const auto* desc = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(
+            module_base + imp_dir.VirtualAddress);
+        for (; desc->Name != 0u; ++desc) {
+            const char* mod_name = reinterpret_cast<const char*>(module_base + desc->Name);
+            if (_stricmp(mod_name, dll_name_ci) != 0) continue;
+            const uint32_t oft_rva = desc->OriginalFirstThunk ? desc->OriginalFirstThunk : desc->FirstThunk;
+            if (!oft_rva || !desc->FirstThunk) continue;
+            const auto* oft = reinterpret_cast<const IMAGE_THUNK_DATA64*>(module_base + oft_rva);
+            const auto* ft  = reinterpret_cast<const IMAGE_THUNK_DATA64*>(module_base + desc->FirstThunk);
+            for (size_t i = 0; oft[i].u1.AddressOfData != 0u; ++i) {
+                if (IMAGE_SNAP_BY_ORDINAL64(oft[i].u1.Ordinal)) continue;
+                const auto* ibn = reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(
+                    module_base + static_cast<size_t>(oft[i].u1.AddressOfData));
+                if (strcmp(reinterpret_cast<const char*>(ibn->Name), func_name) == 0) {
+                    return reinterpret_cast<uintptr_t>(&ft[i].u1.Function);
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0u;
+    }
+    return 0u;
+}
+
+uintptr_t ResolveDelayIatSlotSafe(uintptr_t module_base,
+                                  const char* dll_name_ci,
+                                  const char* func_name) {
+    if (!module_base || !dll_name_ci || !func_name) return 0u;
+    __try {
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(module_base);
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0) return 0u;
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(
+            module_base + static_cast<size_t>(dos->e_lfanew));
+        if (nt->Signature != IMAGE_NT_SIGNATURE ||
+            nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+            return 0u;
+        }
+        const auto& dly_dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT];
+        if (!dly_dir.VirtualAddress || dly_dir.Size < sizeof(IMAGE_DELAYLOAD_DESCRIPTOR)) return 0u;
+
+        const auto* desc = reinterpret_cast<const IMAGE_DELAYLOAD_DESCRIPTOR*>(
+            module_base + dly_dir.VirtualAddress);
+        const size_t max_descs = dly_dir.Size / sizeof(IMAGE_DELAYLOAD_DESCRIPTOR);
+        for (size_t d = 0; d < max_descs && desc[d].DllNameRVA != 0u; ++d) {
+            const bool rva_based = (desc[d].Attributes.AllAttributes & 1u) != 0u;
+            const uintptr_t base_off = rva_based ? module_base : 0u;
+
+            const char* mod_name = reinterpret_cast<const char*>(base_off + desc[d].DllNameRVA);
+            if (_stricmp(mod_name, dll_name_ci) != 0) continue;
+
+            if (!desc[d].ImportNameTableRVA || !desc[d].ImportAddressTableRVA) continue;
+            const auto* int_tab = reinterpret_cast<const IMAGE_THUNK_DATA64*>(base_off + desc[d].ImportNameTableRVA);
+            const auto* iat_tab = reinterpret_cast<const IMAGE_THUNK_DATA64*>(base_off + desc[d].ImportAddressTableRVA);
+            for (size_t i = 0; int_tab[i].u1.AddressOfData != 0u; ++i) {
+                if (IMAGE_SNAP_BY_ORDINAL64(int_tab[i].u1.Ordinal)) continue;
+                const auto* ibn = reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(
+                    base_off + static_cast<size_t>(int_tab[i].u1.AddressOfData));
+                if (strcmp(reinterpret_cast<const char*>(ibn->Name), func_name) == 0) {
+                    return reinterpret_cast<uintptr_t>(&iat_tab[i].u1.Function);
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0u;
+    }
+    return 0u;
+}
+
+bool InstallIatHook(const char* name,
+                    uintptr_t module_base,
+                    const char* dll_name_ci,
+                    const char* func_name,
+                    void* detour_fn,
+                    void** out_orig,
+                    bool pinned_permanent) {
+    const uintptr_t slot = ResolveIatSlotSafe(module_base, dll_name_ci, func_name);
+    if (!slot) return false;
+    return InstallPtrSlotPatch(name, slot, 0u, detour_fn, out_orig, pinned_permanent);
 }
 
 }

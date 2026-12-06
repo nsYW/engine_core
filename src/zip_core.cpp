@@ -14,9 +14,10 @@ namespace eng::zip {
 
 namespace {
 
+std::atomic<eng::par::DeterministicPool*> g_zip_pool{nullptr};
+
 eng::par::DeterministicPool& GetZipWorkerPool(int max_threads) {
-    static std::atomic<eng::par::DeterministicPool*> s_pool{nullptr};
-    eng::par::DeterministicPool* p = s_pool.load(std::memory_order_acquire);
+    eng::par::DeterministicPool* p = g_zip_pool.load(std::memory_order_acquire);
     if (!p) {
         auto* created = new eng::par::DeterministicPool();
         eng::par::PoolConfig cfg{};
@@ -27,7 +28,7 @@ eng::par::DeterministicPool& GetZipWorkerPool(int max_threads) {
         cfg.inline_threshold    = 1u;
         created->Configure(cfg);
         eng::par::DeterministicPool* expected = nullptr;
-        if (s_pool.compare_exchange_strong(expected, created, std::memory_order_acq_rel)) {
+        if (g_zip_pool.compare_exchange_strong(expected, created, std::memory_order_acq_rel)) {
             p = created;
         } else {
             delete created;
@@ -46,6 +47,8 @@ bool DeflateSingleChunk(
     bool is_last,
     std::vector<uint8_t>& out_buf,
     uint32_t& out_crc) {
+
+    if (len > 0x7FFFFFFFu || dict_len > 0x7FFFFFFFu) return false;
 
     zng_stream zs{};
     int rc = zng_deflateInit2(&zs, level, Z_DEFLATED, -15, 9, Z_DEFAULT_STRATEGY);
@@ -134,7 +137,7 @@ bool ParallelDeflateRaw(
         out_final_crc = base_crc;
         return true;
     }
-    if (!src) return false;
+    if (!src || src_len > 0x7FFFFFFFu) return false;
 
     constexpr size_t kParallelThreshold = 512u * 1024u;
     if (src_len < kParallelThreshold || max_threads <= 1) {
@@ -464,6 +467,13 @@ bool ExtractSingleEntryZip(
         pos = next_pos;
     }
     return false;
+}
+
+void ShutdownZipWorkerPool(bool process_terminating) {
+    eng::par::DeterministicPool* p = g_zip_pool.load(std::memory_order_acquire);
+    if (p) {
+        p->Shutdown(process_terminating, !process_terminating);
+    }
 }
 
 }

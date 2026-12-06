@@ -443,7 +443,7 @@ void DeterministicPool::Shutdown(bool process_terminating, bool join_workers) {
             for (uint32_t i = 0u; i < worker_count_; ++i) {
                 if (worker_handles_[i]) hs[cnt++] = reinterpret_cast<HANDLE>(worker_handles_[i]);
             }
-            if (cnt == 0 || WaitForMultipleObjects(cnt, hs, TRUE, 5000) == WAIT_OBJECT_0) {
+            if (cnt == 0 || WaitForMultipleObjects(cnt, hs, TRUE, INFINITE) == WAIT_OBJECT_0) {
                 all_joined = true;
             }
         }

@@ -9,6 +9,10 @@ endif()
 set(SIG_ENGINE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../sig_engine" CACHE PATH "Path to sig_engine repo")
 set(THIRD_PARTY_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party" CACHE PATH "Path containing mimalloc, zlib-ng, libdeflate")
 
+if(NOT TARGET sig_engine AND EXISTS "${SIG_ENGINE_DIR}/CMakeLists.txt")
+    add_subdirectory("${SIG_ENGINE_DIR}" "${CMAKE_BINARY_DIR}/sig_engine")
+endif()
+
 if(NOT TARGET mimalloc_static AND EXISTS "${THIRD_PARTY_DIR}/mimalloc/src/static.c")
     add_library(mimalloc_static OBJECT "${THIRD_PARTY_DIR}/mimalloc/src/static.c")
     set_source_files_properties("${THIRD_PARTY_DIR}/mimalloc/src/static.c" PROPERTIES LANGUAGE CXX)
@@ -43,6 +47,13 @@ add_library(engine_core STATIC
     src/zip_core.cpp
     src/virtual_arena.cpp
     src/par_pool.cpp
+    src/deferred_mt_init.cpp
+    src/d3d_shader_cache.cpp
+    src/threadpool_tamer.cpp
+    src/crash_dump.cpp
+    src/parallel_save_arena.cpp
+    src/async_commit_spool.cpp
+    src/startup_prefetch.cpp
 )
 target_compile_features(engine_core PUBLIC cxx_std_20)
 if(MSVC)
@@ -52,4 +63,4 @@ target_include_directories(engine_core
     PUBLIC  "${CMAKE_CURRENT_SOURCE_DIR}/src"
     PRIVATE "${SIG_ENGINE_DIR}/src" "${CMAKE_BINARY_DIR}/zlib-ng" "${THIRD_PARTY_DIR}/libdeflate"
 )
-target_link_libraries(engine_core PRIVATE mimalloc_static zlibstatic libdeflate_static advapi32 psapi)
+target_link_libraries(engine_core PRIVATE sig_engine mimalloc_static zlibstatic libdeflate_static advapi32 psapi)

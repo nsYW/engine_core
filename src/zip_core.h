@@ -85,4 +85,7 @@ bool ExtractSingleEntryZip(
     const char* entry_name,
     std::vector<uint8_t>& out_raw);
 
+// Cleanly shuts down the internal parallel deflate worker pool (pass process_terminating=true in DLL_PROCESS_DETACH).
+void ShutdownZipWorkerPool(bool process_terminating = false);
+
 }

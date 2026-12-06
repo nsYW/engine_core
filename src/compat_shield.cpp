@@ -190,45 +190,63 @@ void RegisterSelfCodeRange(uintptr_t base, size_t size) {
 
 TargetInspection InspectTargetOwnership(uintptr_t target_addr, uintptr_t eu4_base) {
     TargetInspection res{};
-    uint8_t b[16]{};
-    if (!target_addr || !SafeReadBytes(target_addr, b, sizeof(b))) {
+    uint8_t raw[20]{};
+    size_t read_sz = sizeof(raw);
+    if (!target_addr) {
         res.kind = OwnerKind::Unreadable;
         return res;
     }
-    res.opcode = b[0];
+    if (!SafeReadBytes(target_addr, raw, sizeof(raw))) {
+        read_sz = 16u;
+        if (!SafeReadBytes(target_addr, raw, 16u)) {
+            res.kind = OwnerKind::Unreadable;
+            return res;
+        }
+    }
+
+    // Skip leading Intel CET ENDBR64 (F3 0F 1E FA) / ENDBR32 (F3 0F 1E FB) before inspecting detour opcodes.
+    size_t cet_off = 0u;
+    if (read_sz >= 4u && raw[0] == 0xF3u && raw[1] == 0x0Fu && raw[2] == 0x1Eu &&
+        (raw[3] == 0xFAu || raw[3] == 0xFBu)) {
+        cet_off = 4u;
+    }
+    const uint8_t* b = raw + cet_off;
+    const size_t avail = read_sz - cet_off;
+    const uintptr_t eff_addr = target_addr + cet_off;
+    res.opcode = (avail > 0u) ? b[0] : 0u;
 
     uintptr_t dst = 0;
     bool is_jump = false;
 
-    if (b[0] == 0xE9) {
+    if (avail >= 5u && b[0] == 0xE9) {
         int32_t rel = 0;
         memcpy(&rel, b + 1, 4);
-        dst = static_cast<uintptr_t>(static_cast<intptr_t>(target_addr + 5) + rel);
+        dst = static_cast<uintptr_t>(static_cast<intptr_t>(eff_addr + 5) + rel);
         is_jump = true;
-    } else if (b[0] == 0xEB) {
+    } else if (avail >= 2u && b[0] == 0xEB) {
         int8_t rel = static_cast<int8_t>(b[1]);
-        dst = static_cast<uintptr_t>(static_cast<intptr_t>(target_addr + 2) + rel);
+        dst = static_cast<uintptr_t>(static_cast<intptr_t>(eff_addr + 2) + rel);
         is_jump = true;
-    } else if (b[0] == 0xFF && b[1] == 0x25) {
+    } else if (avail >= 6u && b[0] == 0xFF && b[1] == 0x25) {
         int32_t disp = 0;
         memcpy(&disp, b + 2, 4);
-        uintptr_t ptr_addr = static_cast<uintptr_t>(static_cast<intptr_t>(target_addr + 6) + disp);
+        uintptr_t ptr_addr = static_cast<uintptr_t>(static_cast<intptr_t>(eff_addr + 6) + disp);
         uint64_t val = 0;
         if (SafeReadU64(ptr_addr, val)) {
             dst = static_cast<uintptr_t>(val);
             is_jump = true;
         }
-    } else if (b[0] == 0x48 && b[1] == 0xB8 && b[10] == 0xFF && b[11] == 0xE0) {
+    } else if (avail >= 12u && b[0] == 0x48 && b[1] == 0xB8 && b[10] == 0xFF && b[11] == 0xE0) {
         uint64_t val = 0;
         memcpy(&val, b + 2, 8);
         dst = static_cast<uintptr_t>(val);
         is_jump = true;
-    } else if (b[0] == 0x49 && b[1] == 0xBB && b[10] == 0x41 && b[11] == 0xFF && b[12] == 0xE3) {
+    } else if (avail >= 13u && b[0] == 0x49 && b[1] == 0xBB && b[10] == 0x41 && b[11] == 0xFF && b[12] == 0xE3) {
         uint64_t val = 0;
         memcpy(&val, b + 2, 8);
         dst = static_cast<uintptr_t>(val);
         is_jump = true;
-    } else if (b[0] == 0x68 && b[5] == 0xC7 && b[6] == 0x44 && b[7] == 0x24 && b[8] == 0x04 && b[13] == 0xC3) {
+    } else if (avail >= 14u && b[0] == 0x68 && b[5] == 0xC7 && b[6] == 0x44 && b[7] == 0x24 && b[8] == 0x04 && b[13] == 0xC3) {
         uint32_t lo = 0, hi = 0;
         memcpy(&lo, b + 1, 4);
         memcpy(&hi, b + 9, 4);
@@ -250,20 +268,34 @@ TargetInspection InspectTargetOwnership(uintptr_t target_addr, uintptr_t eu4_bas
     }
 
     uintptr_t final_dst = dst;
-    uint8_t b2[16]{};
-    if (SafeReadBytes(dst, b2, sizeof(b2))) {
-        if (b2[0] == 0xFF && b2[1] == 0x25) {
+    uint8_t raw2[20]{};
+    size_t read2_sz = sizeof(raw2);
+    bool read2_ok = SafeReadBytes(dst, raw2, sizeof(raw2));
+    if (!read2_ok) {
+        read2_sz = 16u;
+        read2_ok = SafeReadBytes(dst, raw2, 16u);
+    }
+    if (read2_ok) {
+        size_t cet2 = 0u;
+        if (read2_sz >= 4u && raw2[0] == 0xF3u && raw2[1] == 0x0Fu && raw2[2] == 0x1Eu &&
+            (raw2[3] == 0xFAu || raw2[3] == 0xFBu)) {
+            cet2 = 4u;
+        }
+        const uint8_t* b2 = raw2 + cet2;
+        const size_t avail2 = read2_sz - cet2;
+        const uintptr_t eff_dst = dst + cet2;
+        if (avail2 >= 6u && b2[0] == 0xFF && b2[1] == 0x25) {
             int32_t disp = 0;
             memcpy(&disp, b2 + 2, 4);
             uint64_t val = 0;
-            if (SafeReadU64(static_cast<uintptr_t>(static_cast<intptr_t>(dst + 6) + disp), val)) {
+            if (SafeReadU64(static_cast<uintptr_t>(static_cast<intptr_t>(eff_dst + 6) + disp), val)) {
                 final_dst = static_cast<uintptr_t>(val);
             }
-        } else if (b2[0] == 0xE9) {
+        } else if (avail2 >= 5u && b2[0] == 0xE9) {
             int32_t rel = 0;
             memcpy(&rel, b2 + 1, 4);
-            final_dst = static_cast<uintptr_t>(static_cast<intptr_t>(dst + 5) + rel);
-        } else if (b2[0] == 0x48 && b2[1] == 0xB8 && b2[10] == 0xFF && b2[11] == 0xE0) {
+            final_dst = static_cast<uintptr_t>(static_cast<intptr_t>(eff_dst + 5) + rel);
+        } else if (avail2 >= 12u && b2[0] == 0x48 && b2[1] == 0xB8 && b2[10] == 0xFF && b2[11] == 0xE0) {
             uint64_t val = 0;
             memcpy(&val, b2 + 2, 8);
             final_dst = static_cast<uintptr_t>(val);

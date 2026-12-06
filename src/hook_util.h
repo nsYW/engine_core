@@ -99,6 +99,32 @@ bool InstallPtrSlotPatch(const char* name,
                          void** out_orig,
                          bool pinned_permanent = false);
 
+// Atomically swaps (or CAS-restores when expected_cur != nullptr) a pointer slot under the unified registry lock,
+// preventing concurrent VirtualProtect page-protection races on shared IAT/vtable pages.
+bool SwapPtrSlotLocked(uintptr_t slot_addr,
+                       void* new_ptr,
+                       void* expected_cur,
+                       void** out_prev = nullptr) noexcept;
+
+// SEH-safe PE64 IAT slot lookup by DLL name (case-insensitive) and exact export name. Returns 0 if not found.
+uintptr_t ResolveIatSlotSafe(uintptr_t module_base,
+                             const char* dll_name_ci,
+                             const char* func_name);
+
+// SEH-safe PE64 Delay-Import (.didat) IAT slot lookup by DLL name (case-insensitive) and exact export name.
+uintptr_t ResolveDelayIatSlotSafe(uintptr_t module_base,
+                                  const char* dll_name_ci,
+                                  const char* func_name);
+
+// High-level atomic IAT hook backed by PatchRegistry (PatchTransaction rollback safe).
+bool InstallIatHook(const char* name,
+                    uintptr_t module_base,
+                    const char* dll_name_ci,
+                    const char* func_name,
+                    void* detour_fn,
+                    void** out_orig,
+                    bool pinned_permanent = false);
+
 bool InstallInlineAuto(const char* name,
                        uintptr_t target_addr,
                        size_t near_len,
@@ -108,9 +134,28 @@ bool InstallInlineAuto(const char* name,
                        bool* out_used_near5 = nullptr,
                        bool pinned_permanent = false);
 
+// Fail-closed verified inline hook: zero-heap SEH-reads up to min(fn_size ? fn_size : .pdata_or_256, 65536) bytes,
+// skips leading Intel CET ENDBR64 (F3 0F 1E FA), checks E8 return-address tear + primary/cold-chunk inbound branches,
+// and forwards verified lengths to InstallInlineAuto.
+bool InstallInlineVerified(const char* name,
+                           uintptr_t target_addr,
+                           size_t fn_size,
+                           bool allow_relocatable,
+                           void* detour_fn,
+                           void** out_orig,
+                           bool* out_used_near5 = nullptr,
+                           bool pinned_permanent = false);
+
 bool UninstallPatchByTarget(uintptr_t target_addr);
 
 void UninstallAllHooks();
+
+// Unregisters dynamic x64 growable unwind tables on clean unload (no-op when process_terminating == true).
+void ShutdownNearPool(bool process_terminating = false);
+
+// Flushes process-wide write buffers and waits a bounded grace period so threads observe unhooked state.
+// WARNING: NEVER call inside DllMain (OS Loader Lock / FlushProcessWriteBuffers / Sleep deadlock hazard).
+bool WaitForHooksQuiescent(uint32_t grace_ms = 20);
 
 class PatchTransaction {
 public:
@@ -130,6 +175,34 @@ private:
     bool     committed_   = false;
 };
 
+// RAII per-instance Shadow VTable hook: clones from (orig_vtable - 1) so MSVC x64 RTTICompleteObjectLocator
+// at vtable[-1] is preserved for dynamic_cast/typeid, and atomically swaps the object's vptr.
+class ShadowVTableHook {
+public:
+    ShadowVTableHook() noexcept = default;
+    ~ShadowVTableHook() noexcept;
+
+    ShadowVTableHook(const ShadowVTableHook&) = delete;
+    ShadowVTableHook& operator=(const ShadowVTableHook&) = delete;
+
+    bool Attach(void* obj_instance, size_t slot_count) noexcept;
+    bool HookSlot(size_t slot_index, void* detour_fn, void** out_orig = nullptr) noexcept;
+    bool UnhookSlot(size_t slot_index) noexcept;
+    void Detach(bool process_terminating = false) noexcept;
+
+    bool   IsAttached() const noexcept { return attached_; }
+    size_t SlotCount() const noexcept { return slot_count_; }
+    void** OriginalVTable() const noexcept { return orig_vtable_; }
+    void** ShadowVTable() const noexcept { return shadow_alloc_ ? (shadow_alloc_ + 1) : nullptr; }
+
+private:
+    void*  instance_     = nullptr;
+    void** orig_vtable_  = nullptr;
+    void** shadow_alloc_ = nullptr; // shadow_alloc_[0] = orig_vtable_[-1] (RTTI COL), shadow_alloc_[1..] = vtable slots
+    size_t slot_count_   = 0;
+    bool   attached_     = false;
+};
+
 HookStats GetHookStats();
 
 uint32_t GetNearPoolProtectionForTest();
@@ -144,10 +217,12 @@ using perf_hook::HookKind;
 using perf_hook::HookRecord;
 using perf_hook::HookStats;
 using perf_hook::PatchTransaction;
+using perf_hook::ShadowVTableHook;
 using perf_hook::InitNearPool;
 using perf_hook::AllocNearStub;
 using perf_hook::AllocNearStubForAnchor;
 using perf_hook::SealNearPool;
+using perf_hook::ShutdownNearPool;
 using perf_hook::BeginHookBatch;
 using perf_hook::EndHookBatch;
 using perf_hook::SafeReadBytes;
@@ -160,9 +235,15 @@ using perf_hook::InstallHookNear5;
 using perf_hook::InstallHook;
 using perf_hook::InstallCodeBytesPatch;
 using perf_hook::InstallPtrSlotPatch;
+using perf_hook::SwapPtrSlotLocked;
+using perf_hook::ResolveIatSlotSafe;
+using perf_hook::ResolveDelayIatSlotSafe;
+using perf_hook::InstallIatHook;
 using perf_hook::InstallInlineAuto;
+using perf_hook::InstallInlineVerified;
 using perf_hook::UninstallPatchByTarget;
 using perf_hook::UninstallAllHooks;
+using perf_hook::WaitForHooksQuiescent;
 using perf_hook::GetHookStats;
 using perf_hook::GetNearPoolProtectionForTest;
 using perf_hook::ProbeNearPoolWxForAnchor;

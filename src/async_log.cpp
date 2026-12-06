@@ -4,22 +4,25 @@
 #include "os_tune.h"
 #include <atomic>
 #include <cstring>
+#include <cwchar>
 #include <new>
 
 namespace eu4_log {
 
 namespace {
 
-constexpr uint32_t kMaxProducers  = 256u;
-constexpr uint32_t kRingSize      = 65536u;
-constexpr uint32_t kRingMask      = kRingSize - 1u;
-constexpr uint32_t kMaxLineBytes  = 2048u;
+constexpr uint32_t kMaxProducers   = 256u;
+constexpr uint32_t kRingSize       = 65536u;
+constexpr uint32_t kRingMask       = kRingSize - 1u;
+constexpr uint32_t kMaxLineBytes   = 2048u;
+constexpr uint32_t kMaxChannelPath = 2048u;
+constexpr uint32_t kMaxWidePath    = 1024u;
 
 struct Channel {
-    char   path[512]   = {};
-    HANDLE handle      = INVALID_HANDLE_VALUE;
-    bool   used        = false;
-    bool   opened_once = false;
+    char   path[kMaxChannelPath] = {};
+    HANDLE handle                = INVALID_HANDLE_VALUE;
+    bool   used                  = false;
+    bool   opened_once           = false;
 };
 
 struct alignas(128) ProducerRing {
@@ -37,12 +40,12 @@ struct alignas(128) GlobalLogState {
     std::atomic<uint32_t> num_producers{0};
     std::atomic<uint32_t> num_channels{0};
 
-    std::atomic<uint64_t> enqueued_lines{0};
-    std::atomic<uint64_t> flushed_lines{0};
+    alignas(128) std::atomic<uint64_t> enqueued_lines{0};
+    alignas(128) std::atomic<uint64_t> flushed_lines{0};
     std::atomic<uint64_t> dropped_lines{0};
     std::atomic<uint64_t> sync_fallbacks{0};
 
-    SRWLOCK  channel_lock = SRWLOCK_INIT;
+    alignas(128) SRWLOCK  channel_lock = SRWLOCK_INIT;
     SRWLOCK  drain_lock   = SRWLOCK_INIT;
     SRWLOCK  recycle_lock = SRWLOCK_INIT;
     HANDLE   wake_event   = nullptr;
@@ -55,22 +58,177 @@ std::atomic<ProducerRing*> g_rings[kMaxProducers]{};
 
 thread_local uint32_t t_ring_idx = 0xFFFFFFFFu;
 
+bool Utf8OrAcpToWide(const char* src, wchar_t* out, size_t out_cap) noexcept {
+    if (!src || !src[0] || !out || out_cap < 2u) return false;
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, src, -1, out, static_cast<int>(out_cap));
+    if (n <= 0) {
+        n = MultiByteToWideChar(CP_ACP, 0, src, -1, out, static_cast<int>(out_cap));
+    }
+    return n > 1;
+}
+
+bool NormalizeLongPathW(const wchar_t* raw, wchar_t* out, size_t out_cap) noexcept {
+    if (!raw || !raw[0] || !out || out_cap < 2u) return false;
+    const size_t max_in = (out_cap < kMaxWidePath) ? out_cap : kMaxWidePath;
+    const size_t raw_len = wcsnlen(raw, max_in);
+    if (raw_len == 0u || raw_len >= max_in) return false;
+
+    wchar_t tmp[kMaxWidePath]{};
+    for (size_t i = 0; i < raw_len; ++i) {
+        tmp[i] = (raw[i] == L'/') ? L'\\' : raw[i];
+    }
+    tmp[raw_len] = L'\0';
+
+    const bool has_ext =
+        (raw_len >= 4u && tmp[0] == L'\\' && tmp[1] == L'\\' &&
+         (tmp[2] == L'?' || tmp[2] == L'.') && tmp[3] == L'\\');
+    if (!has_ext && raw_len >= 248u) {
+        wchar_t full[kMaxWidePath]{};
+        const DWORD full_len_dw = GetFullPathNameW(tmp, static_cast<DWORD>(kMaxWidePath), full, nullptr);
+        if (full_len_dw == 0u || full_len_dw >= kMaxWidePath) return false;
+        const size_t full_len = static_cast<size_t>(full_len_dw);
+        if (full_len >= 2u && full[0] == L'\\' && full[1] == L'\\') {
+            const size_t need = 8u + (full_len - 2u);
+            if (need + 1u > out_cap) return false;
+            memcpy(out, L"\\\\?\\UNC\\", 8u * sizeof(wchar_t));
+            memcpy(out + 8u, full + 2u, (full_len - 2u + 1u) * sizeof(wchar_t));
+            return true;
+        }
+        const size_t need = 4u + full_len;
+        if (need + 1u > out_cap) return false;
+        memcpy(out, L"\\\\?\\", 4u * sizeof(wchar_t));
+        memcpy(out + 4u, full, (full_len + 1u) * sizeof(wchar_t));
+        return true;
+    }
+
+    if (raw_len + 1u > out_cap) return false;
+    memcpy(out, tmp, (raw_len + 1u) * sizeof(wchar_t));
+    return true;
+}
+
+bool EnsureDirTreeW(const wchar_t* dir) noexcept {
+    wchar_t buf[kMaxWidePath]{};
+    if (!NormalizeLongPathW(dir, buf, kMaxWidePath)) return false;
+    size_t len = wcslen(buf);
+    while (len > 1u && buf[len - 1u] == L'\\') {
+        if (len == 3u && buf[1] == L':') break;
+        if (len == 7u && wcsncmp(buf, L"\\\\?\\", 4u) == 0 && buf[5] == L':') break;
+        buf[--len] = L'\0';
+    }
+    const DWORD attr = GetFileAttributesW(buf);
+    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) return true;
+
+    size_t start_idx = 0u;
+    if (wcsncmp(buf, L"\\\\?\\UNC\\", 8u) == 0) {
+        size_t pos = 8u;
+        int slashes = 0;
+        while (buf[pos] != L'\0' && slashes < 2) {
+            if (buf[pos] == L'\\') ++slashes;
+            ++pos;
+        }
+        start_idx = pos;
+    } else if (wcsncmp(buf, L"\\\\?\\", 4u) == 0 && buf[4] != L'\0' && buf[5] == L':') {
+        start_idx = (buf[6] == L'\\') ? 7u : 6u;
+    } else if (buf[0] == L'\\' && buf[1] == L'\\') {
+        size_t pos = 2u;
+        int slashes = 0;
+        while (buf[pos] != L'\0' && slashes < 2) {
+            if (buf[pos] == L'\\') ++slashes;
+            ++pos;
+        }
+        start_idx = pos;
+    } else if (buf[0] != L'\0' && buf[1] == L':') {
+        start_idx = (buf[2] == L'\\') ? 3u : 2u;
+    }
+
+    for (size_t i = start_idx; buf[i] != L'\0'; ++i) {
+        if (buf[i] == L'\\' && i > 0u) {
+            buf[i] = L'\0';
+            CreateDirectoryW(buf, nullptr);
+            buf[i] = L'\\';
+        }
+    }
+    if (CreateDirectoryW(buf, nullptr)) return true;
+    const DWORD a2 = GetFileAttributesW(buf);
+    return (a2 != INVALID_FILE_ATTRIBUTES && (a2 & FILE_ATTRIBUTE_DIRECTORY));
+}
+
+bool BuildFallbackLogPathW(const wchar_t* primary_path, wchar_t* out, size_t out_cap) noexcept {
+    if (!out || out_cap < 2u) return false;
+    wchar_t local_app[kMaxWidePath]{};
+    const DWORD env_len = GetEnvironmentVariableW(L"LOCALAPPDATA", local_app, kMaxWidePath);
+    if (env_len == 0u || env_len >= kMaxWidePath) return false;
+
+    size_t base_len = static_cast<size_t>(env_len);
+    while (base_len > 0u && (local_app[base_len - 1u] == L'\\' || local_app[base_len - 1u] == L'/')) {
+        local_app[--base_len] = L'\0';
+    }
+    static constexpr wchar_t kSuffix[] = L"\\PdxPerfAccel\\logs";
+    constexpr size_t kSuffixLen = (sizeof(kSuffix) / sizeof(wchar_t)) - 1u;
+    if (base_len + kSuffixLen + 1u >= kMaxWidePath) return false;
+
+    wchar_t fallback_dir[kMaxWidePath]{};
+    memcpy(fallback_dir, local_app, base_len * sizeof(wchar_t));
+    memcpy(fallback_dir + base_len, kSuffix, (kSuffixLen + 1u) * sizeof(wchar_t));
+    if (!EnsureDirTreeW(fallback_dir)) return false;
+
+    const wchar_t* fname = L"pdx_perf_accel.log";
+    if (primary_path && primary_path[0]) {
+        const wchar_t* last_sep = nullptr;
+        for (const wchar_t* p = primary_path; *p != L'\0'; ++p) {
+            if (*p == L'\\' || *p == L'/' || *p == L':') last_sep = p;
+        }
+        const wchar_t* cand = last_sep ? (last_sep + 1) : primary_path;
+        if (cand[0] != L'\0' && wcscmp(cand, L".") != 0 && wcscmp(cand, L"..") != 0) {
+            fname = cand;
+        }
+    }
+
+    const size_t dir_len = base_len + kSuffixLen;
+    const size_t fn_len = wcslen(fname);
+    if (dir_len + 1u + fn_len + 1u > kMaxWidePath) return false;
+
+    wchar_t raw_full[kMaxWidePath]{};
+    memcpy(raw_full, fallback_dir, dir_len * sizeof(wchar_t));
+    raw_full[dir_len] = L'\\';
+    memcpy(raw_full + dir_len + 1u, fname, (fn_len + 1u) * sizeof(wchar_t));
+    return NormalizeLongPathW(raw_full, out, out_cap);
+}
+
+HANDLE OpenLogHandleW(const wchar_t* wpath, bool already_opened) noexcept {
+    if (!wpath || !wpath[0]) return INVALID_HANDLE_VALUE;
+    if (!already_opened) {
+        return CreateFileW(wpath, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
+    return CreateFileW(wpath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                       nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+}
+
 // Caller MUST hold drain_lock (or terminating == true).
 HANDLE EnsureChannelHandle(uint32_t ch_id) {
     if (ch_id >= kMaxChannels) return INVALID_HANDLE_VALUE;
     Channel& ch = g_log.channels[ch_id];
     if (ch.handle != INVALID_HANDLE_VALUE) return ch.handle;
     if (!ch.used || !ch.path[0]) return INVALID_HANDLE_VALUE;
-    // Truncate cleanly at most ONCE per process launch; any subsequent re-open appends so logs are never wiped.
-    if (!ch.opened_once) {
-        ch.handle = CreateFileA(ch.path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (ch.handle != INVALID_HANDLE_VALUE) {
-            ch.opened_once = true;
+
+    wchar_t raw_wpath[kMaxWidePath]{};
+    wchar_t primary_wpath[kMaxWidePath]{};
+    HANDLE h = INVALID_HANDLE_VALUE;
+    if (Utf8OrAcpToWide(ch.path, raw_wpath, kMaxWidePath) &&
+        NormalizeLongPathW(raw_wpath, primary_wpath, kMaxWidePath)) {
+        // Truncate cleanly at most ONCE per process launch; any subsequent re-open appends so logs are never wiped.
+        h = OpenLogHandleW(primary_wpath, ch.opened_once);
+    }
+    if (h == INVALID_HANDLE_VALUE) {
+        wchar_t fallback_wpath[kMaxWidePath]{};
+        if (BuildFallbackLogPathW(raw_wpath[0] ? raw_wpath : nullptr, fallback_wpath, kMaxWidePath)) {
+            h = OpenLogHandleW(fallback_wpath, ch.opened_once);
         }
-    } else {
-        ch.handle = CreateFileA(ch.path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
+    if (h != INVALID_HANDLE_VALUE) {
+        ch.handle = h;
+        ch.opened_once = true;
     }
     return ch.handle;
 }
@@ -252,12 +410,18 @@ void InitAsyncLogger() {
 }
 
 void StartBackgroundDrainThread() {
+    if (g_log.terminating.load(std::memory_order_acquire)) return;
     if (!g_log.initialized.load(std::memory_order_acquire)) {
         InitAsyncLogger();
     }
     bool expected = false;
     if (!g_log.thread_started.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
         return;
+    }
+    // Reset stop_flag and recreate wake_event if previously stopped via ShutdownAsyncLogger(false).
+    g_log.stop_flag.store(false, std::memory_order_release);
+    if (!g_log.wake_event) {
+        g_log.wake_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     }
     // Pin our DLL in memory so a rogue FreeLibrary can never unmap the background drain thread.
     HMODULE hPin = nullptr;

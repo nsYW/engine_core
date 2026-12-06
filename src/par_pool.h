@@ -77,15 +77,15 @@ private:
         int32_t       num_total = 1;
     };
 
-    struct alignas(64) SharedState {
-        Job job{};
-        alignas(64) std::atomic<int32_t>  next_idx{0};
-        alignas(64) std::atomic<uint32_t> job_gen{0};
-        alignas(64) std::atomic<uint32_t> done_cnt{0};
-        alignas(64) std::atomic<int32_t>  cancel_flag{0};
-        alignas(64) std::atomic<uint32_t> shutdown_flag{0};
-        alignas(64) std::atomic<uint32_t> sleeping_cnt{0};
-        alignas(64) std::atomic<uint32_t> active_owner{0};
+    struct alignas(128) SharedState {
+        alignas(128) Job job{};
+        alignas(128) std::atomic<int32_t>  next_idx{0};
+        alignas(128) std::atomic<uint32_t> job_gen{0};
+        alignas(128) std::atomic<uint32_t> done_cnt{0};
+        alignas(128) std::atomic<int32_t>  cancel_flag{0};
+        alignas(128) std::atomic<uint32_t> shutdown_flag{0};
+        alignas(128) std::atomic<uint32_t> sleeping_cnt{0};
+        alignas(128) std::atomic<uint32_t> active_owner{0};
     };
 
     static unsigned long __stdcall WorkerThreadEntry(void* param);

@@ -57,8 +57,13 @@ bool InitSystemVersion() {
 }
 
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
+    (void)lpvReserved;
     if (fdwReason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hinstDLL);
+        // Pin this proxy DLL for process lifetime so exported version.dll thunks can never be unmapped.
+        HMODULE hPinnedSelf = nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                           reinterpret_cast<LPCWSTR>(&DllMain), &hPinnedSelf);
         if (!InitSystemVersion()) return FALSE;
 
         wchar_t exe_dir[eng::loader::kPathBufLen] = {};
@@ -67,10 +72,8 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
             eng::loader::LoadPluginsFromSubdir(exe_dir, ENG_PROXY_PLUGIN_SUBDIR, L"version.dll");
         }
     } else if (fdwReason == DLL_PROCESS_DETACH) {
-        if (lpvReserved == nullptr && g_sys_version) {
-            FreeLibrary(g_sys_version);
-            g_sys_version = nullptr;
-        }
+        // Intentionally never FreeLibrary(g_sys_version): exported proxy thunks jump directly
+        // through g_orig_* pointers and may still be invoked by other modules during shutdown.
     }
     return TRUE;
 }

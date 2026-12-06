@@ -21,7 +21,8 @@ constexpr uint32_t kStatFlushMask  = 63u;
 SlabBinding g_binding{};
 alignas(128) std::atomic<HANDLE> g_crt_heap{nullptr};
 alignas(128) std::atomic<bool>   g_accept_new{false};
-bool g_initialized = false;
+alignas(128) std::atomic<bool>   g_initialized{false};
+alignas(128) std::atomic<int>    g_init_state{0}; // 0=uninit, 1=initializing, 2=initialized
 
 alignas(128) std::atomic<uint64_t> g_passthrough_allocs{0};
 alignas(128) std::atomic<uint64_t> g_cross_dll_frees{0};
@@ -52,8 +53,13 @@ bool g_ntdll_tramp_near = false;
 __forceinline HANDLE GetEu4CrtHeap() {
     HANDLE h = g_crt_heap.load(std::memory_order_relaxed);
     if (h) return h;
-    if (!g_binding.host_base || !g_binding.rva_crt_heap_ptr) return nullptr;
-    HANDLE cur = *reinterpret_cast<HANDLE const*>(g_binding.host_base + g_binding.rva_crt_heap_ptr);
+    HANDLE cur = nullptr;
+    if (g_binding.host_base && g_binding.rva_crt_heap_ptr) {
+        cur = *reinterpret_cast<HANDLE const*>(g_binding.host_base + g_binding.rva_crt_heap_ptr);
+    } else {
+        // Zero-signature ProcessHeap mode (static /MT hosts like HOI4 & Stellaris use GetProcessHeap()).
+        cur = GetProcessHeap();
+    }
     if (cur) g_crt_heap.store(cur, std::memory_order_release);
     return cur;
 }
@@ -165,13 +171,27 @@ LPVOID WINAPI DetourHeapReAlloc(HANDLE hHeap, DWORD dwFlags, LPVOID lpMem, SIZE_
     return g_orig_heap_realloc(hHeap, dwFlags, lpMem, dwBytes);
 }
 
-bool VerifyIatPointsToKernelOrNtdll(uintptr_t slot_addr, HMODULE hK32, HMODULE hNt,
+bool VerifyIatPointsToKernelOrNtdll(uintptr_t slot_addr, HMODULE hK32, HMODULE hKBase,
+                                    HMODULE hNt, HMODULE hXray,
                                     const char* k32_name, const char* nt_name) {
     void* cur = nullptr;
     if (!perf_hook::SafeReadBytes(slot_addr, &cur, sizeof(cur)) || !cur) return false;
-    void* exp1 = hK32 ? reinterpret_cast<void*>(GetProcAddress(hK32, k32_name)) : nullptr;
-    void* exp2 = hNt  ? reinterpret_cast<void*>(GetProcAddress(hNt,  nt_name))  : nullptr;
-    return (cur == exp1 || cur == exp2);
+    void* exp1 = hK32   ? reinterpret_cast<void*>(GetProcAddress(hK32,   k32_name)) : nullptr;
+    void* exp2 = hNt    ? reinterpret_cast<void*>(GetProcAddress(hNt,    nt_name))  : nullptr;
+    void* exp3 = hKBase ? reinterpret_cast<void*>(GetProcAddress(hKBase, k32_name)) : nullptr;
+    if (cur == exp1 || cur == exp2 || cur == exp3) {
+        return true;
+    }
+    if (hXray) {
+        HMODULE hCurMod = nullptr;
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCSTR>(cur), &hCurMod) &&
+            hCurMod == hXray) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void AppendLog(const char* path, const char* line) {
@@ -193,7 +213,25 @@ void ConfigureMimalloc() {
 }
 
 bool InitSlabAllocator(const SlabBinding& binding, const char* log_path) {
-    if (g_initialized) return true;
+    if (g_initialized.load(std::memory_order_acquire)) return true;
+
+    int expected = 0;
+    if (!g_init_state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+        while (g_init_state.load(std::memory_order_acquire) == 1) {
+            YieldProcessor();
+        }
+        return g_initialized.load(std::memory_order_acquire);
+    }
+
+    struct InitStateResetGuard {
+        bool committed = false;
+        ~InitStateResetGuard() {
+            if (!committed) {
+                g_init_state.store(0, std::memory_order_release);
+            }
+        }
+    } init_guard;
+
     g_binding = binding;
     const uintptr_t host_base = binding.host_base;
     if (!host_base || !binding.rva_iat_heap_alloc || !binding.rva_iat_heap_free ||
@@ -214,12 +252,14 @@ bool InitSlabAllocator(const SlabBinding& binding, const char* log_path) {
         return false;
     }
 
-    HMODULE hK32 = GetModuleHandleA("kernel32.dll");
+    HMODULE hK32   = GetModuleHandleA("kernel32.dll");
+    HMODULE hKBase = GetModuleHandleA("kernelbase.dll");
+    HMODULE hXray  = GetModuleHandleA("pdx_xray.dll");
     bool iat_match =
-        VerifyIatPointsToKernelOrNtdll(host_base + binding.rva_iat_heap_alloc,   hK32, hNtdll, "HeapAlloc",   "RtlAllocateHeap") &&
-        VerifyIatPointsToKernelOrNtdll(host_base + binding.rva_iat_heap_free,    hK32, hNtdll, "HeapFree",    "RtlFreeHeap") &&
-        VerifyIatPointsToKernelOrNtdll(host_base + binding.rva_iat_heap_realloc, hK32, hNtdll, "HeapReAlloc", "RtlReAllocateHeap") &&
-        VerifyIatPointsToKernelOrNtdll(host_base + binding.rva_iat_heap_size,    hK32, hNtdll, "HeapSize",    "RtlSizeHeap");
+        VerifyIatPointsToKernelOrNtdll(host_base + binding.rva_iat_heap_alloc,   hK32, hKBase, hNtdll, hXray, "HeapAlloc",   "RtlAllocateHeap") &&
+        VerifyIatPointsToKernelOrNtdll(host_base + binding.rva_iat_heap_free,    hK32, hKBase, hNtdll, hXray, "HeapFree",    "RtlFreeHeap") &&
+        VerifyIatPointsToKernelOrNtdll(host_base + binding.rva_iat_heap_realloc, hK32, hKBase, hNtdll, hXray, "HeapReAlloc", "RtlReAllocateHeap") &&
+        VerifyIatPointsToKernelOrNtdll(host_base + binding.rva_iat_heap_size,    hK32, hKBase, hNtdll, hXray, "HeapSize",    "RtlSizeHeap");
     if (!iat_match) {
         eu4_compat::g_foreign_heap_hooked.store(true, std::memory_order_release);
         char msg[240];
@@ -232,40 +272,29 @@ bool InitSlabAllocator(const SlabBinding& binding, const char* log_path) {
     GetEu4CrtHeap();
     ConfigureMimalloc();
 
-    const size_t near0 = sig_x64::AutoComputeNearLen(reinterpret_cast<const uint8_t*>(pRtlFree),    32, 5);
-    const size_t abs0  = sig_x64::AutoComputeNearLen(reinterpret_cast<const uint8_t*>(pRtlFree),    32, 14);
-    const size_t near1 = sig_x64::AutoComputeNearLen(reinterpret_cast<const uint8_t*>(pRtlReAlloc), 32, 5);
-    const size_t abs1  = sig_x64::AutoComputeNearLen(reinterpret_cast<const uint8_t*>(pRtlReAlloc), 32, 14);
-    const size_t near2 = sig_x64::AutoComputeNearLen(reinterpret_cast<const uint8_t*>(pRtlSize),    32, 5);
-    const size_t abs2  = sig_x64::AutoComputeNearLen(reinterpret_cast<const uint8_t*>(pRtlSize),    32, 14);
-    if ((near0 == 0 && abs0 == 0) || (near1 == 0 && abs1 == 0) || (near2 == 0 && abs2 == 0)) {
-        AppendLog(log_path, "[mimalloc] ntdll Rtl*Heap prologue check failed — safe fallback to native heap");
-        return false;
-    }
-
     // Pin DLL in memory permanently before activating ntdll shields so FreeLibrary can never unmap them.
     HMODULE hPin = nullptr;
     GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
                        reinterpret_cast<LPCSTR>(&DetourRtlFreeHeap), &hPin);
 
-    // Atomic transactional install via unified PatchRegistry (SuspendThreads + EnsureRipNotInRange + W^X RX seal)
+    // Atomic transactional install via unified PatchRegistry (SEH + prologue safety + CET ENDBR64 + W^X RX seal)
     perf_hook::PatchTransaction txn(false);
     bool n0 = false, n1 = false, n2 = false;
     bool ok = true;
-    ok = ok && perf_hook::InstallInlineAuto("ntdll!RtlFreeHeap",
-        reinterpret_cast<uintptr_t>(pRtlFree), near0, abs0,
+    ok = ok && perf_hook::InstallInlineVerified("ntdll!RtlFreeHeap",
+        reinterpret_cast<uintptr_t>(pRtlFree), 0u, true,
         reinterpret_cast<void*>(&DetourRtlFreeHeap),
         reinterpret_cast<void**>(&g_orig_rtl_free_heap), &n0, true);
-    ok = ok && perf_hook::InstallInlineAuto("ntdll!RtlReAllocateHeap",
-        reinterpret_cast<uintptr_t>(pRtlReAlloc), near1, abs1,
+    ok = ok && perf_hook::InstallInlineVerified("ntdll!RtlReAllocateHeap",
+        reinterpret_cast<uintptr_t>(pRtlReAlloc), 0u, true,
         reinterpret_cast<void*>(&DetourRtlReAllocateHeap),
         reinterpret_cast<void**>(&g_orig_rtl_realloc_heap), &n1, true);
-    ok = ok && perf_hook::InstallInlineAuto("ntdll!RtlSizeHeap",
-        reinterpret_cast<uintptr_t>(pRtlSize), near2, abs2,
+    ok = ok && perf_hook::InstallInlineVerified("ntdll!RtlSizeHeap",
+        reinterpret_cast<uintptr_t>(pRtlSize), 0u, true,
         reinterpret_cast<void*>(&DetourRtlSizeHeap),
         reinterpret_cast<void**>(&g_orig_rtl_size_heap), &n2, true);
     if (!ok) {
-        AppendLog(log_path, "[mimalloc] ntdll Rtl*Heap commit failed — rolled back cleanly");
+        AppendLog(log_path, "[mimalloc] ntdll Rtl*Heap verified commit failed — rolled back cleanly");
         return false;
     }
 
@@ -297,7 +326,9 @@ bool InitSlabAllocator(const SlabBinding& binding, const char* log_path) {
     g_ntdll_tramp_near = (n0 && n1 && n2);
     g_shielded_hooks = 3;
     g_accept_new.store(true, std::memory_order_release);
-    g_initialized = true;
+    g_initialized.store(true, std::memory_order_release);
+    init_guard.committed = true;
+    g_init_state.store(2, std::memory_order_release);
     char msg[240];
     sprintf_s(msg, "  [IAT+RtlShield %s] Microsoft mimalloc v2.1.9 (eager_commit=%d, purge=%dms, W^X RX tramp, %s ntdll shield) : OK",
               binding.log_tag ? binding.log_tag : "engine",
@@ -308,13 +339,53 @@ bool InitSlabAllocator(const SlabBinding& binding, const char* log_path) {
     return true;
 }
 
+bool InitSlabAllocatorAutoIat(uintptr_t host_base,
+                              const char* host_name,
+                              const char* log_tag,
+                              const char* log_path) {
+    if (!host_base) {
+        host_base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+    }
+    if (!host_base) return false;
+
+    auto resolve_heap_rva = [host_base](const char* fn) -> uintptr_t {
+        static constexpr const char* kHeapDlls[] = {
+            "kernel32.dll",
+            "api-ms-win-core-heap-l1-1-0.dll",
+            "api-ms-win-core-heap-l1-2-0.dll",
+            "kernelbase.dll"
+        };
+        for (const char* dll : kHeapDlls) {
+            const uintptr_t slot = perf_hook::ResolveIatSlotSafe(host_base, dll, fn);
+            if (slot > host_base) return slot - host_base;
+        }
+        return 0u;
+    };
+
+    SlabBinding b{};
+    b.host_base            = host_base;
+    b.host_name            = host_name ? host_name : "host.exe";
+    b.log_tag              = log_tag ? log_tag : "engine";
+    b.rva_crt_heap_ptr     = 0u; // ProcessHeap mode
+    b.rva_iat_heap_alloc   = resolve_heap_rva("HeapAlloc");
+    b.rva_iat_heap_free    = resolve_heap_rva("HeapFree");
+    b.rva_iat_heap_realloc = resolve_heap_rva("HeapReAlloc");
+    b.rva_iat_heap_size    = resolve_heap_rva("HeapSize");
+    if (!b.rva_iat_heap_alloc || !b.rva_iat_heap_free ||
+        !b.rva_iat_heap_realloc || !b.rva_iat_heap_size) {
+        AppendLog(log_path, "[mimalloc] AutoIat failed to resolve KERNEL32 Heap* IAT slots");
+        return false;
+    }
+    return InitSlabAllocator(b, log_path);
+}
+
 void ShutdownSlabAllocator() {
     g_accept_new.store(false, std::memory_order_release);
 }
 
 SlabStats GetSlabStats() {
     SlabStats s{};
-    s.active = g_initialized;
+    s.active = g_initialized.load(std::memory_order_acquire);
     s.passthrough_allocs = g_passthrough_allocs.load(std::memory_order_relaxed);
     s.cross_dll_frees = g_cross_dll_frees.load(std::memory_order_relaxed);
     s.shielded_dlls = g_shielded_hooks;
@@ -381,8 +452,12 @@ bool TestVerifyNtdllPrologues() {
     for (int i = 0; i < 3; ++i) {
         auto* p = reinterpret_cast<const uint8_t*>(GetProcAddress(hNtdll, names[i]));
         if (!p) return false;
-        size_t len = sig_x64::AutoComputeNearLen(p, 32, min_bytes);
-        if (len < min_bytes) {
+        uint8_t buf[64]{};
+        if (!perf_hook::SafeReadBytes(reinterpret_cast<uintptr_t>(p), buf, sizeof(buf))) return false;
+        const size_t cet_off = sig_x64::ResolveCetSafePatchOffset(buf, sizeof(buf));
+        size_t len = 0u;
+        if (!sig_x64::VerifySafeProloguePatch(buf + cet_off, sizeof(buf) - cet_off, min_bytes, true, len) ||
+            len < min_bytes) {
             printf("[FAIL] ntdll!%s safe prologue decode failed (len=%zu, need=%zu)\n", names[i], len, min_bytes);
             return false;
         }
