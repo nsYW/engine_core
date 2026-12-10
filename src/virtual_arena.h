@@ -13,23 +13,26 @@ struct WxDualMap {
     size_t           size            = 0;
     bool             wx_dual         = false;
     bool             used_large_page = false;
-    // Additive fields appended at the end for 100% ABI compatibility:
+    // Append-only fields for ABI compatibility:
     void*            unwind_table    = nullptr;
     RUNTIME_FUNCTION unwind_entry    = {};
 };
 
-// Allocates a W^X dual-mapped region (rw_base = PAGE_READWRITE, rx_base = PAGE_EXECUTE_READ).
-// Falls back to VirtualAlloc(PAGE_EXECUTE_READWRITE) only if section mapping fails (e.g. restricted sandbox).
+// W^X dual-mapped region (rw=RW, rx=RX); strict_wx=true fails closed instead of RWX fallback.
 bool AllocWxDualMap(size_t min_bytes, bool prefer_large_pages, WxDualMap& out) noexcept;
-// Overload with optional strict W^X enforcement (when strict_wx == true, fails closed instead of RWX fallback).
 bool AllocWxDualMap(size_t min_bytes, bool prefer_large_pages, WxDualMap& out, bool strict_wx) noexcept;
+
+// Near-anchor W^X dual-map within +-max_dist (MapViewOfFile3 with Win7 MapViewOfFileEx/near-RW fallbacks).
+bool AllocNearWxDualMap(uintptr_t anchor_addr,
+                        size_t size,
+                        WxDualMap& out,
+                        bool strict_wx = true,
+                        uint64_t max_dist = 0x70000000ULL) noexcept;
 void FreeWxDualMap(WxDualMap& region) noexcept;
 
-// Flushes the instruction cache on the executable RX view after writing code through rw_base.
 bool FlushCodeView(const WxDualMap& region, size_t offset = 0, size_t bytes = 0) noexcept;
 
-// Registers / unregisters a minimal leaf x64 RUNTIME_FUNCTION + UNWIND_INFO table for the RX view
-// via ntdll!RtlAddGrowableFunctionTable so SEH/stack unwinding works cleanly across JIT/trampoline code.
+// Registers/unregisters leaf x64 RUNTIME_FUNCTION + UNWIND_INFO via ntdll!RtlAddGrowableFunctionTable.
 bool RegisterGrowableUnwindTable(WxDualMap& region, size_t code_offset = 0, size_t code_size = 0) noexcept;
 void UnregisterGrowableUnwindTable(WxDualMap& region, bool process_terminating = false) noexcept;
 

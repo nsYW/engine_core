@@ -27,10 +27,10 @@ constexpr size_t   kMinEntryWireSize        = kEntryHeaderWireSize + sizeof(uint
 constexpr uint32_t kMaxPathChars            = 32768u;
 constexpr uint32_t kHardMaxManifestEntries  = 262144u;
 
-constexpr size_t   kReadChunkBytes          = 256u * 1024u;        // 256 KiB sequential stream scratch buffer
-constexpr uint64_t kMappedPrefetchMinBytes  = 1024ULL * 1024ULL;   // 1 MiB threshold for PrefetchVirtualMemory
-constexpr uint64_t kMapWindowBytes          = 16ULL * 1024ULL * 1024ULL; // 16 MiB map window
-constexpr DWORD    kWriteChunkBytes         = 64u * 1024u * 1024u; // 64 MiB per WriteFile call
+constexpr size_t   kReadChunkBytes          = 256u * 1024u;
+constexpr uint64_t kMappedPrefetchMinBytes  = 1024ULL * 1024ULL;
+constexpr uint64_t kMapWindowBytes          = 16ULL * 1024ULL * 1024ULL;
+constexpr DWORD    kWriteChunkBytes         = 64u * 1024u * 1024u;
 
 constexpr uint64_t kFnv1aOffsetBasis        = 0xCBF29CE484222325ULL;
 constexpr uint64_t kFnv1aPrime              = 0x00000100000001B3ULL;
@@ -844,23 +844,19 @@ std::wstring StartupPrefetchEngine::normalize_path(std::wstring_view raw_path) {
     }
     s.swap(collapsed);
 
-    // Strip leading "./" sequences.
     while (s.size() >= 2u && s[0] == L'.' && s[1] == L'/') {
         s.erase(0u, 2u);
     }
 
-    // Collapse interior "/./" segments.
     size_t pos = 0u;
     while ((pos = s.find(L"/./", pos)) != std::wstring::npos) {
         s.erase(pos, 2u);
     }
 
-    // Strip trailing "/."
     while (s.size() >= 2u && s[s.size() - 2u] == L'/' && s[s.size() - 1u] == L'.') {
         s.erase(s.size() - 2u, 2u);
     }
 
-    // Strip trailing '/' except root ("/", "//", "x:/").
     while (s.size() > 1u && s.back() == L'/') {
         if (is_unc && s.size() == 2u) {
             break;
@@ -904,7 +900,6 @@ bool StartupPrefetchEngine::is_dynamic_path(std::wstring_view path) noexcept {
         L".lock"
     };
 
-    // Inspect each path segment between '/' or '\' delimiters.
     size_t pos = 0u;
     std::wstring_view last_segment;
     while (pos < path.size()) {
@@ -1031,7 +1026,6 @@ bool StartupPrefetchEngine::save_manifest(const std::wstring& manifest_path, uin
         snapshot = recorded_;
     }
 
-    // Serialize into bounded wire buffer (<= kMaxManifestFileBytes).
     size_t est_bytes = kManifestHeaderWireSize;
     for (const auto& e : snapshot) {
         const size_t entry_bytes = kEntryHeaderWireSize + e.path.size() * sizeof(uint16_t);
@@ -1254,7 +1248,6 @@ bool StartupPrefetchEngine::launch_prefetch(
     auto* srw = reinterpret_cast<SRWLOCK*>(&run_srw_);
     auto* cv  = reinterpret_cast<CONDITION_VARIABLE*>(&run_cv_);
 
-    // Clean up handles from any previously completed run before starting a new one.
     auto state = std::make_shared<detail::PrefetchRunState>();
     state->files_scheduled = static_cast<uint64_t>(paths.size());
     state->max_total_bytes = max_total_bytes;
@@ -1380,7 +1373,6 @@ bool StartupPrefetchEngine::launch_prefetch(
         WakeAllConditionVariable(cv);
     }
 
-    // Release spawn sentinel ref.
     state->release_worker_ref();
     return true;
 }

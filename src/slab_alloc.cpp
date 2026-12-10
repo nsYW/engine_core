@@ -172,26 +172,14 @@ LPVOID WINAPI DetourHeapReAlloc(HANDLE hHeap, DWORD dwFlags, LPVOID lpMem, SIZE_
 }
 
 bool VerifyIatPointsToKernelOrNtdll(uintptr_t slot_addr, HMODULE hK32, HMODULE hKBase,
-                                    HMODULE hNt, HMODULE hXray,
+                                    HMODULE hNt,
                                     const char* k32_name, const char* nt_name) {
     void* cur = nullptr;
     if (!perf_hook::SafeReadBytes(slot_addr, &cur, sizeof(cur)) || !cur) return false;
     void* exp1 = hK32   ? reinterpret_cast<void*>(GetProcAddress(hK32,   k32_name)) : nullptr;
     void* exp2 = hNt    ? reinterpret_cast<void*>(GetProcAddress(hNt,    nt_name))  : nullptr;
     void* exp3 = hKBase ? reinterpret_cast<void*>(GetProcAddress(hKBase, k32_name)) : nullptr;
-    if (cur == exp1 || cur == exp2 || cur == exp3) {
-        return true;
-    }
-    if (hXray) {
-        HMODULE hCurMod = nullptr;
-        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                               reinterpret_cast<LPCSTR>(cur), &hCurMod) &&
-            hCurMod == hXray) {
-            return true;
-        }
-    }
-    return false;
+    return (cur == exp1 || cur == exp2 || cur == exp3);
 }
 
 void AppendLog(const char* path, const char* line) {
@@ -241,29 +229,28 @@ bool InitSlabAllocator(const SlabBinding& binding, const char* log_path) {
 
     HMODULE hNtdll = GetModuleHandleA("ntdll.dll");
     if (!hNtdll) {
-        AppendLog(log_path, "[mimalloc] ntdll.dll not found — fallback to native heap");
+        AppendLog(log_path, "[mimalloc] ntdll.dll not found - fallback to native heap");
         return false;
     }
     void* pRtlFree    = reinterpret_cast<void*>(GetProcAddress(hNtdll, "RtlFreeHeap"));
     void* pRtlReAlloc = reinterpret_cast<void*>(GetProcAddress(hNtdll, "RtlReAllocateHeap"));
     void* pRtlSize    = reinterpret_cast<void*>(GetProcAddress(hNtdll, "RtlSizeHeap"));
     if (!pRtlFree || !pRtlReAlloc || !pRtlSize) {
-        AppendLog(log_path, "[mimalloc] ntdll Rtl*Heap exports missing — fallback to native heap");
+        AppendLog(log_path, "[mimalloc] ntdll Rtl*Heap exports missing - fallback to native heap");
         return false;
     }
 
     HMODULE hK32   = GetModuleHandleA("kernel32.dll");
     HMODULE hKBase = GetModuleHandleA("kernelbase.dll");
-    HMODULE hXray  = GetModuleHandleA("pdx_xray.dll");
     bool iat_match =
-        VerifyIatPointsToKernelOrNtdll(host_base + binding.rva_iat_heap_alloc,   hK32, hKBase, hNtdll, hXray, "HeapAlloc",   "RtlAllocateHeap") &&
-        VerifyIatPointsToKernelOrNtdll(host_base + binding.rva_iat_heap_free,    hK32, hKBase, hNtdll, hXray, "HeapFree",    "RtlFreeHeap") &&
-        VerifyIatPointsToKernelOrNtdll(host_base + binding.rva_iat_heap_realloc, hK32, hKBase, hNtdll, hXray, "HeapReAlloc", "RtlReAllocateHeap") &&
-        VerifyIatPointsToKernelOrNtdll(host_base + binding.rva_iat_heap_size,    hK32, hKBase, hNtdll, hXray, "HeapSize",    "RtlSizeHeap");
+        VerifyIatPointsToKernelOrNtdll(host_base + binding.rva_iat_heap_alloc,   hK32, hKBase, hNtdll, "HeapAlloc",   "RtlAllocateHeap") &&
+        VerifyIatPointsToKernelOrNtdll(host_base + binding.rva_iat_heap_free,    hK32, hKBase, hNtdll, "HeapFree",    "RtlFreeHeap") &&
+        VerifyIatPointsToKernelOrNtdll(host_base + binding.rva_iat_heap_realloc, hK32, hKBase, hNtdll, "HeapReAlloc", "RtlReAllocateHeap") &&
+        VerifyIatPointsToKernelOrNtdll(host_base + binding.rva_iat_heap_size,    hK32, hKBase, hNtdll, "HeapSize",    "RtlSizeHeap");
     if (!iat_match) {
         eng::compat::g_foreign_heap_hooked.store(true, std::memory_order_release);
         char msg[240];
-        sprintf_s(msg, "[mimalloc] %s IAT slot signature mismatch (possible foreign heap hook) — safe fallback to native heap",
+        sprintf_s(msg, "[mimalloc] %s IAT slot signature mismatch (possible foreign heap hook) - safe fallback to native heap",
                   binding.host_name ? binding.host_name : "host.exe");
         AppendLog(log_path, msg);
         return false;
@@ -294,7 +281,7 @@ bool InitSlabAllocator(const SlabBinding& binding, const char* log_path) {
         reinterpret_cast<void*>(&DetourRtlSizeHeap),
         reinterpret_cast<void**>(&g_orig_rtl_size_heap), &n2, true);
     if (!ok) {
-        AppendLog(log_path, "[mimalloc] ntdll Rtl*Heap verified commit failed — rolled back cleanly");
+        AppendLog(log_path, "[mimalloc] ntdll Rtl*Heap verified commit failed - rolled back cleanly");
         return false;
     }
 
@@ -316,7 +303,7 @@ bool InitSlabAllocator(const SlabBinding& binding, const char* log_path) {
         reinterpret_cast<void**>(&g_orig_heap_alloc), true);
     if (!ok) {
         char msg[240];
-        sprintf_s(msg, "[mimalloc] %s IAT hook failed — rolled back cleanly to native heap",
+        sprintf_s(msg, "[mimalloc] %s IAT hook failed - rolled back cleanly to native heap",
                   binding.host_name ? binding.host_name : "host.exe");
         AppendLog(log_path, msg);
         return false;
@@ -389,10 +376,12 @@ SlabStats GetSlabStats() {
     s.passthrough_allocs = g_passthrough_allocs.load(std::memory_order_relaxed);
     s.cross_dll_frees = g_cross_dll_frees.load(std::memory_order_relaxed);
     s.shielded_dlls = g_shielded_hooks;
-    size_t elapsed = 0, user_ms = 0, sys_ms = 0, cur_rss = 0, peak_rss = 0, cur_commit = 0, peak_commit = 0, pf = 0;
-    mi_process_info(&elapsed, &user_ms, &sys_ms, &cur_rss, &peak_rss, &cur_commit, &peak_commit, &pf);
-    s.current_commit_mb = cur_commit / (1024ULL * 1024ULL);
-    s.peak_commit_mb = peak_commit / (1024ULL * 1024ULL);
+    if (s.active) {
+        size_t elapsed = 0, user_ms = 0, sys_ms = 0, cur_rss = 0, peak_rss = 0, cur_commit = 0, peak_commit = 0, pf = 0;
+        mi_process_info(&elapsed, &user_ms, &sys_ms, &cur_rss, &peak_rss, &cur_commit, &peak_commit, &pf);
+        s.current_commit_mb = cur_commit / (1024ULL * 1024ULL);
+        s.peak_commit_mb = peak_commit / (1024ULL * 1024ULL);
+    }
     return s;
 }
 

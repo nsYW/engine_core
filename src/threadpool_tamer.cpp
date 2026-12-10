@@ -55,57 +55,25 @@ DWORD_PTR WINAPI DetourSetThreadAffinityMask(HANDLE hThread, DWORD_PTR dwThreadA
 PoolSizingPlan ComputeRecommendedPoolSplit(const eng::os::CpuTopologyInfo& topo) noexcept {
     PoolSizingPlan plan{};
     if (topo.is_steam_deck) {
-        // Steam Deck (4C/8T Zen 2 APU, 15W TDP): cap Normal <= 4 and BelowNormal = 2
+        // Steam Deck (4C/8T Zen 2 APU, 15W TDP): cap Normal = 4 and BelowNormal = 2
         // to eliminate thermal/power throttling while keeping the deadlock-free floor.
         plan.normal_workers       = 4u;
         plan.below_normal_workers = 2u;
         return plan;
     }
 
-    const uint32_t lcpus = (topo.logical_cpus > 0u) ? topo.logical_cpus : 4u;
+    // Delegate Normal worker count to the unified USL topology model while preserving
+    // the verified deadlock-free floor (normal >= 4, below_normal >= 2).
+    const eng::os::WorkerCapRecommendation rec = eng::os::RecommendOptimalWorkers(topo, 64u, 32u);
+    plan.normal_workers = std::max<uint32_t>(4u, rec.normal_workers);
 
-    if (topo.perf_phys_cores > 0u) {
-        // Physical P-core-first formula: avoids SMT oversubscription once >= 6 physical P-cores exist,
-        // and scales BelowNormal workers strictly from L3-bearing background physical cores.
-        uint32_t norm = 0u;
-        if (topo.perf_phys_cores >= 6u) {
-            norm = std::clamp(topo.perf_phys_cores, 4u, 12u);
-        } else {
-            const uint32_t perf_logical = (topo.perf_cpu_set_count > 0u) ? topo.perf_cpu_set_count : lcpus;
-            norm = std::clamp(perf_logical, 4u, 6u);
-        }
-        plan.normal_workers       = norm;
-        plan.below_normal_workers = std::clamp(topo.bg_phys_cores / 4u, 2u, 4u);
-        return plan;
+    const uint32_t bg_phys = (topo.bg_phys_cores > 0u) ? topo.bg_phys_cores : (topo.bg_cpu_set_count / 2u);
+    if (bg_phys > 0u) {
+        plan.below_normal_workers = std::clamp<uint32_t>(bg_phys / 4u, 2u, 4u);
+    } else {
+        const uint32_t lcpus = (topo.logical_cpus > 0u) ? topo.logical_cpus : 4u;
+        plan.below_normal_workers = (lcpus >= 12u) ? 4u : 2u;
     }
-
-    if (topo.is_hybrid_p_e && topo.perf_cpu_set_count >= 4u) {
-        // Hybrid Intel P+E (e.g. 8P+16E = 24 threads): cap Normal workers to P-core logical count
-        // (<= 12) and keep BelowNormal small (2..4) so 2*N workers stop thrashing 16 E-cores!
-        uint32_t norm = topo.perf_cpu_set_count;
-        if (norm > 12u) norm = 12u;
-        if (norm < 4u)  norm = 4u;
-        plan.normal_workers       = norm;
-        plan.below_normal_workers = (topo.bg_cpu_set_count >= 4u) ? 4u : 2u;
-        return plan;
-    }
-
-    if (topo.is_asymmetric_l3 && topo.perf_cpu_set_count >= 4u) {
-        // Dual-CCD X3D (e.g. 7950X3D / 9950X3D): keep Normal workers on the V-Cache CCD.
-        uint32_t norm = topo.perf_cpu_set_count;
-        if (norm > 12u) norm = 12u;
-        plan.normal_workers       = norm;
-        plan.below_normal_workers = 4u;
-        return plan;
-    }
-
-    // Uniform topology: use half logical CPUs (physical core estimate), clamped to [4, 12],
-    // preventing 2*N oversubscription (46-62 threads) on high-core CPUs.
-    uint32_t phys_est = (lcpus >= 8u) ? (lcpus >> 1) : lcpus;
-    if (phys_est < 4u)  phys_est = 4u;
-    if (phys_est > 12u) phys_est = 12u;
-    plan.normal_workers       = phys_est;
-    plan.below_normal_workers = (lcpus >= 12u) ? 4u : 2u;
     return plan;
 }
 
@@ -220,7 +188,6 @@ void SafeTaskSpinWait(const volatile uint8_t* state_ptr,
     eng::os::InitOsTune();
     const auto& topo = eng::os::GetTopologyInfo();
 
-    // Phase 1: short PAUSE spin + bounded WAITPKG C0.1/C0.2 wait (15us deadline) when hardware supports it.
     if (pause_iters > 0u) {
         if (topo.has_waitpkg) {
             const uint32_t quick_pauses = (pause_iters < 8u) ? pause_iters : 8u;
@@ -229,7 +196,6 @@ void SafeTaskSpinWait(const volatile uint8_t* state_ptr,
                 _mm_pause();
             }
 
-            // Compute ~15us TSC window (bounded within ~10-25us for 1..6 GHz TSC).
             uint64_t wait_ticks = (topo.tsc_khz > 0ULL) ? ((topo.tsc_khz * 15ULL) / 1000ULL) : 45000ULL;
             if (wait_ticks < 10000ULL)  wait_ticks = 10000ULL;
             if (wait_ticks > 150000ULL) wait_ticks = 150000ULL;
@@ -239,7 +205,7 @@ void SafeTaskSpinWait(const volatile uint8_t* state_ptr,
                 _umonitor(const_cast<uint8_t*>(state_ptr));
                 if (*state_ptr >= done_threshold) return;
                 const uint64_t deadline = __rdtsc() + wait_ticks;
-                // Bit 0 = 1 => C0.1 (fast wake), Bit 0 = 0 => C0.2 (deeper power save on later rounds).
+                // ctrl bit 0: 1 = C0.1 fast wake, 0 = C0.2 deeper sleep.
                 const unsigned int ctrl = (round < 2u) ? 1u : 0u;
                 (void)_umwait(ctrl, deadline);
             }
@@ -251,13 +217,12 @@ void SafeTaskSpinWait(const volatile uint8_t* state_ptr,
         }
     }
 
-    // Phase 2: bounded SwitchToThread yields.
     for (uint32_t i = 0u; i < yield_iters; ++i) {
         if (*state_ptr >= done_threshold) return;
         SwitchToThread();
     }
 
-    // Phase 3: cooperative short sleep (never infinite wait because workers do not signal a CV).
+    // Cooperative bounded sleep (never infinite wait: workers do not signal a CV).
     uint32_t sleep_rounds = 0u;
     while (*state_ptr < done_threshold) {
         if (sleep_rounds < 4u) {
@@ -414,22 +379,19 @@ bool InstallSpinPauseYieldStub(const SpinPauseYieldStubSpec& spec) noexcept {
                 p += 7u;
             }
         } else if (spec.base_reg_idx != 2u) {
-            // mov rdx, base_reg
             p[0] = 0x48u;
             p[1] = 0x89u;
             p[2] = static_cast<uint8_t>(0xC0u | (spec.base_reg_idx << 3) | 2u);
             p += 3u;
         }
 
-        // test rdx, rdx; je back_lbl
         p[0] = 0x48u; p[1] = 0x85u; p[2] = 0xD2u; p += 3u;
         p[0] = 0x74u; p[1] = 0x00u;
         je_patch = p + 1;
         p += 2u;
     }
 
-    // Preserve RCX (keeps Sleep(ecx) arguments & Win64 stack alignment intact before relocated call).
-    // push rcx; mov ecx, loops
+    // Preserve RCX (keeps Sleep(ecx) arg & Win64 16B stack alignment intact before relocated call).
     p[0] = 0x51u; p += 1u;
     p[0] = 0xB9u;
     std::memcpy(p + 1, &loops, 4u);
@@ -488,7 +450,6 @@ bool InstallSpinPauseYieldStub(const SpinPauseYieldStubSpec& spec) noexcept {
             eng::patch::SealNearPool();
             return false;
         }
-        // Early-exit from inside loop: pop rcx, then fall through to back_lbl.
         p[0] = 0x59u; p += 1u;
         uint8_t* const back_lbl = p;
 

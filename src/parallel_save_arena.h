@@ -32,7 +32,6 @@ void DispatchBlocks(
 
 } // namespace detail
 
-// Fast, zero-locale, zero-virtual byte writer backed by a contiguous std::vector<uint8_t>.
 class ShardByteWriter {
 public:
     explicit ShardByteWriter(std::vector<uint8_t>& buf) noexcept : buf_(buf) {}
@@ -110,7 +109,6 @@ public:
         write_u64(bits);
     }
 
-    // Fast locale-independent ASCII decimal integer serialization.
     void write_dec_u64(uint64_t v) {
         char tmp[24];
         char* const end = tmp + sizeof(tmp);
@@ -136,7 +134,6 @@ private:
     std::vector<uint8_t>& buf_;
 };
 
-// Owned contiguous byte shard covering half-open entity range [start_index, end_index).
 struct SaveShardBuffer {
     std::vector<uint8_t> bytes;
     size_t               start_index = 0u;
@@ -213,9 +210,7 @@ struct ParallelSaveConfig {
     uint32_t max_blocks               = 1024u;
 };
 
-// Deterministic sharded parallel entity serialization engine.
-// Performs zero disk I/O during serialization and produces a byte stream 100% identical to
-// single-threaded sequential serialization in ascending entity index order [0..entity_count-1].
+// Sharded parallel entity serializer: zero disk I/O, byte-identical to sequential [0..entity_count-1].
 class ParallelSaveArena {
 public:
     static constexpr size_t   kMaxShardInitialReserve = 64u * 1024u * 1024u;

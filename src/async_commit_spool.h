@@ -36,14 +36,7 @@ struct SaveCommitRequest {
     std::function<void(bool ok, uint64_t bytes_written)> on_complete;
 };
 
-// Zero-double-write-amplification background save-commit pipeline for SP + MP local saves,
-// plus synchronous direct bypass for MP Hotjoin transfer streams or critical commits.
-//
-// Thread-safety & DLL lifecycle:
-// - Construction never spawns threads (100% DllMain / static-init safe).
-// - Worker thread spawns lazily on the first AsyncBackground submit().
-// - Single ordered FIFO worker guarantees sequential overwrites to the same path never race.
-// - Atomic temp-file write + FlushFileBuffers + MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH).
+// Construction is DllMain-safe; the single FIFO worker spawns lazily on first AsyncBackground submit().
 class AsyncCommitSpool {
 public:
     explicit AsyncCommitSpool(size_t max_queue_depth = 8u) noexcept;
@@ -52,19 +45,12 @@ public:
     AsyncCommitSpool(const AsyncCommitSpool&) = delete;
     AsyncCommitSpool& operator=(const AsyncCommitSpool&) = delete;
 
-    // Submits a save commit request.
-    // - SyncDirect: executes transform_fn + atomic disk commit (if target_path non-empty) synchronously
-    //   on the caller thread and returns final success status.
-    // - AsyncBackground: moves request into the bounded FIFO queue, lazily starts the single worker
-    //   thread, and returns true immediately (blocks only if queue is at max_queue_depth).
+    // SyncDirect executes inline; AsyncBackground enqueues (blocks only at max_queue_depth).
     bool submit(SaveCommitRequest req);
 
-    // Blocks until all queued and in-flight asynchronous commits have finished (including on_complete).
     void barrier_flush();
 
-    // Flushes all pending work and cleanly joins the worker thread.
-    // Pass process_terminating=true ONLY inside DllMain(DLL_PROCESS_DETACH, lpvReserved != nullptr)
-    // to avoid OS Loader Lock deadlocks.
+    // Pass process_terminating=true ONLY in DllMain(DLL_PROCESS_DETACH, lpvReserved != nullptr) to avoid Loader Lock deadlocks.
     void shutdown(bool process_terminating = false);
 
     SaveCommitTelemetry telemetry() const noexcept;

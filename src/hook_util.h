@@ -1,6 +1,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace perf_hook {
 
@@ -210,6 +211,67 @@ uint32_t GetNearPoolProtectionForTest();
 // Diagnostic helper: verifies near-anchor allocation + W^X PAGE_EXECUTE_READ transition and frees the test page.
 bool ProbeNearPoolWxForAnchor(uintptr_t anchor_addr, bool* out_is_near = nullptr);
 
+// Emits a 5-byte RIP-relative JMP (E9 rel32) at dst targeting target. Returns false if out of +-2 GiB range.
+inline bool EmitRel32Jmp(uint8_t* dst, uintptr_t target) noexcept {
+    if (!dst) return false;
+    const int64_t disp = static_cast<int64_t>(target) -
+                         static_cast<int64_t>(reinterpret_cast<uintptr_t>(dst) + 5u);
+    if (disp < INT32_MIN || disp > INT32_MAX) return false;
+    dst[0] = 0xE9u;
+    const int32_t d = static_cast<int32_t>(disp);
+    std::memcpy(dst + 1u, &d, 4u);
+    return true;
+}
+
+// Emits a 6-byte RIP-relative Jcc (0F <jcc_opcode2> rel32, e.g. 0x84 je / 0x85 jne / 0x8E jle) at dst.
+inline bool EmitRel32Jcc(uint8_t* dst, uint8_t jcc_opcode2, uintptr_t target) noexcept {
+    if (!dst) return false;
+    const int64_t disp = static_cast<int64_t>(target) -
+                         static_cast<int64_t>(reinterpret_cast<uintptr_t>(dst) + 6u);
+    if (disp < INT32_MIN || disp > INT32_MAX) return false;
+    dst[0] = 0x0Fu;
+    dst[1] = jcc_opcode2;
+    const int32_t d = static_cast<int32_t>(disp);
+    std::memcpy(dst + 2u, &d, 4u);
+    return true;
+}
+
+// W^X near-pool leaf wrapper (<=4 reg args, RAX return): prepends CET ENDBR64, saves volatile
+// {rcx..r11, xmm0..5} with 16-byte RSP alignment + shadow space, and registers exact x64 UNWIND_INFO.
+uintptr_t EmitLtcgSafeLeafWrapper(uintptr_t target_detour, uintptr_t anchor_addr = 0u) noexcept;
+
+template <typename DetourFn, typename OrigFn = DetourFn>
+inline bool InstallNear5Detour(const char* name,
+                               uintptr_t target,
+                               uint8_t near_len,
+                               DetourFn detour,
+                               OrigFn* out_orig) noexcept {
+    if (!target || near_len < 5u || near_len > 24u) return false;
+    unsigned char orig_bytes[24]{};
+    if (!SafeReadBytes(target, orig_bytes, near_len)) return false;
+    void* tramp = nullptr;
+    if (!InstallHookNear5(name, target, orig_bytes, near_len, near_len,
+                          reinterpret_cast<void*>(detour), &tramp)) {
+        return false;
+    }
+    if (out_orig) {
+        *out_orig = reinterpret_cast<OrigFn>(tramp);
+    }
+    return true;
+}
+
+template <typename DetourFn, typename OrigFn = DetourFn>
+inline bool InstallNear5LeafDetour(const char* name,
+                                   uintptr_t target,
+                                   uint8_t near_len,
+                                   DetourFn detour,
+                                   OrigFn* out_orig) noexcept {
+    if (!target) return false;
+    const uintptr_t wrapper = EmitLtcgSafeLeafWrapper(reinterpret_cast<uintptr_t>(detour), target);
+    if (!wrapper) return false;
+    return InstallNear5Detour(name, target, near_len, reinterpret_cast<void*>(wrapper), out_orig);
+}
+
 }
 
 namespace eng::patch {
@@ -247,4 +309,9 @@ using perf_hook::WaitForHooksQuiescent;
 using perf_hook::GetHookStats;
 using perf_hook::GetNearPoolProtectionForTest;
 using perf_hook::ProbeNearPoolWxForAnchor;
+using perf_hook::EmitRel32Jmp;
+using perf_hook::EmitRel32Jcc;
+using perf_hook::EmitLtcgSafeLeafWrapper;
+using perf_hook::InstallNear5Detour;
+using perf_hook::InstallNear5LeafDetour;
 }

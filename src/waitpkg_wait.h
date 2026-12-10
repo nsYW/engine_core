@@ -1,9 +1,5 @@
 #pragma once
-// -----------------------------------------------------------------------------
-// engine_core: P-WCH v2.0 WAITPKG (UMONITOR/UMWAIT) adaptive task-wait primitives
-// Baseline x86-64 safe: WAITPKG is strictly gated by CPUID.(EAX=7,ECX=0):ECX[5]
-// plus a one-shot SEH probe at init, with bounded TSC deadlines (zero deadlocks).
-// -----------------------------------------------------------------------------
+// WAITPKG (UMONITOR/UMWAIT) adaptive waits gated by CPUID.(7,0):ECX[5] + SEH probe.
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -38,7 +34,6 @@ inline bool TscReached(uint64_t now, uint64_t deadline) noexcept {
 
 } // namespace detail
 
-// Detects hardware + OS/hypervisor support for WAITPKG (UMONITOR/UMWAIT) once.
 inline bool HasWaitpkg() noexcept {
     static std::atomic<int32_t> s_state{-1}; // -1=unprobed, 0=no, 1=yes
     int32_t cur = s_state.load(std::memory_order_acquire);
@@ -58,8 +53,7 @@ inline bool HasWaitpkg() noexcept {
     return ok;
 }
 
-// 3-phase adaptive deadlock-free byte-range wait (used for signal-free task state bytes).
-// Completes when `static_cast<uint8_t>(*state_ptr - done_min) <= done_span`.
+// Deadlock-free adaptive byte-range wait; completes when (uint8_t)(*state_ptr - done_min) <= done_span.
 inline void WaitByteRangeV2(const volatile uint8_t* state_ptr,
                             uint8_t done_min,
                             uint8_t done_span,
@@ -82,7 +76,6 @@ inline void WaitByteRangeV2(const volatile uint8_t* state_ptr,
     const uint64_t chunk25 = 25ull * tpu;
     const uint64_t chunk100 = 100ull * tpu;
 
-    // Phase 1: low-latency wake (~50ns with UMONITOR/UMWAIT C0.1, or tight 4x PAUSE).
     for (;;) {
         if (use_waitpkg) {
             _umonitor(const_cast<uint8_t*>(state_ptr));
@@ -94,7 +87,7 @@ inline void WaitByteRangeV2(const volatile uint8_t* state_ptr,
             if (detail::TscReached(now, p1_end)) break;
             const uint64_t next_chunk = now + chunk25;
             const uint64_t dl = detail::TscReached(next_chunk, p1_end) ? p1_end : next_chunk;
-            (void)_umwait(1u /* C0.1 light */, dl);
+            (void)_umwait(1u /* C0.1 */, dl);
         } else {
             _mm_pause();
             _mm_pause();
@@ -108,7 +101,6 @@ inline void WaitByteRangeV2(const volatile uint8_t* state_ptr,
         if (detail::TscReached(__rdtsc(), p1_end)) break;
     }
 
-    // Phase 2: interleaved yield + brief power-efficient monitor.
     while (static_cast<uint8_t>(*state_ptr - done_min) > done_span) {
         if (yield_loops) yield_loops->fetch_add(1u, std::memory_order_relaxed);
         SwitchToThread();
@@ -129,13 +121,13 @@ inline void WaitByteRangeV2(const volatile uint8_t* state_ptr,
         }
     }
 
-    // Phase 3: long straggler wait — C0.2 deep UMWAIT frees P-core turbo headroom while avoiding kernel storm.
+    // Long straggler wait: C0.2 UMWAIT preserves P-core turbo headroom while bounding kernel yields.
     uint32_t rounds = 0u;
     while (static_cast<uint8_t>(*state_ptr - done_min) > done_span) {
         if (use_waitpkg) {
             _umonitor(const_cast<uint8_t*>(state_ptr));
             if (static_cast<uint8_t>(*state_ptr - done_min) <= done_span) return;
-            (void)_umwait(0u /* C0.2 deep */, __rdtsc() + chunk100);
+            (void)_umwait(0u /* C0.2 */, __rdtsc() + chunk100);
             if (static_cast<uint8_t>(*state_ptr - done_min) <= done_span) return;
             if ((++rounds & 3u) == 0u) {
                 if (yield_loops) yield_loops->fetch_add(1u, std::memory_order_relaxed);
@@ -148,8 +140,6 @@ inline void WaitByteRangeV2(const volatile uint8_t* state_ptr,
     }
 }
 
-// Monitors `watch_ptr` in bounded chunks until either `is_ready()` returns true or `deadline_tsc` expires.
-// Returns true if `is_ready()` became true before deadline.
 template <typename ReadyPred>
 inline bool SpinHoldWithWaitpkg(const volatile void* watch_ptr,
                                 uint64_t deadline_tsc,

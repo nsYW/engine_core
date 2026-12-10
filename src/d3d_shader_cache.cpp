@@ -2,6 +2,7 @@
 #include <windows.h>
 
 #include "d3d_shader_cache.h"
+#include "async_commit_spool.h"
 #include "async_log.h"
 #include "hook_util.h"
 #include "sig_engine.h"
@@ -10,6 +11,10 @@
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include <list>
+#include <memory>
+#include <string>
+#include <unordered_map>
 
 namespace eng::gfx {
 
@@ -22,6 +27,9 @@ constexpr size_t   kCacheDirCap        = 1024u;
 constexpr size_t   kMaxFileSuffixLen   = 96u;
 constexpr size_t   kBlobPathCap        = kCacheDirCap + kMaxFileSuffixLen;
 constexpr size_t   kMaxShaderMacros    = 2048u;
+constexpr size_t   kRamCacheMaxEntries = 512u;
+constexpr size_t   kRamCacheMaxBytes   = 32u * 1024u * 1024u;
+constexpr size_t   kAsyncSpoolMaxDepth = 512u;
 
 #pragma pack(push, 1)
 struct DiskBlobHeader {
@@ -72,6 +80,119 @@ std::atomic<uint64_t>        g_misses{0};
 std::atomic<uint64_t>        g_passthroughs{0};
 std::atomic<uint64_t>        g_corrupt_evicts{0};
 std::atomic<uint64_t>        g_bytes_saved{0};
+std::atomic<uint32_t>        g_async_pending{0};
+
+SRWLOCK                      g_ram_cache_lock = SRWLOCK_INIT;
+SRWLOCK                      g_spool_lock     = SRWLOCK_INIT;
+
+struct ShaderKeyHash {
+    size_t operator()(const ShaderCacheKey& k) const noexcept {
+        const uint64_t mixed = k.h1 ^ (k.h2 * 0x9E3779B97F4A7C15ULL);
+        return static_cast<size_t>(mixed ^ (mixed >> 32));
+    }
+};
+
+struct RamCacheEntry {
+    std::vector<uint8_t>              bytes;
+    std::list<ShaderCacheKey>::iterator order_it;
+};
+
+struct RamCacheState {
+    std::unordered_map<ShaderCacheKey, RamCacheEntry, ShaderKeyHash> map;
+    std::list<ShaderCacheKey>                                        order;
+    size_t                                                           total_bytes = 0u;
+};
+
+// Intentionally immortal singletons so late process-exit callers never touch destroyed containers.
+RamCacheState& GetRamCache() noexcept {
+    static RamCacheState* const s_cache = new RamCacheState();
+    return *s_cache;
+}
+
+std::shared_ptr<eng::save::AsyncCommitSpool>& GetSpoolSlot() noexcept {
+    static std::shared_ptr<eng::save::AsyncCommitSpool>* const s_slot =
+        new std::shared_ptr<eng::save::AsyncCommitSpool>();
+    return *s_slot;
+}
+
+bool IsDllShutdownInProgress() noexcept {
+    using FnRtlDllShutdownInProgress = BOOLEAN(NTAPI*)(void);
+    const HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll");
+    if (!hNtdll) return false;
+    const auto fn = reinterpret_cast<FnRtlDllShutdownInProgress>(
+        GetProcAddress(hNtdll, "RtlDllShutdownInProgress"));
+    return fn != nullptr && fn() != 0;
+}
+
+bool RamCacheLookup(const ShaderCacheKey& key, std::vector<uint8_t>& out_bytes) {
+    out_bytes.clear();
+    AcquireSRWLockShared(&g_ram_cache_lock);
+    const RamCacheState& rc = GetRamCache();
+    const auto it = rc.map.find(key);
+    if (it != rc.map.end()) {
+        out_bytes = it->second.bytes;
+        ReleaseSRWLockShared(&g_ram_cache_lock);
+        return !out_bytes.empty();
+    }
+    ReleaseSRWLockShared(&g_ram_cache_lock);
+    return false;
+}
+
+void RamCacheInsert(const ShaderCacheKey& key, const void* data, size_t size) {
+    if (!data || size == 0u || size > kRamCacheMaxBytes) return;
+    std::vector<uint8_t> copy(size);
+    std::memcpy(copy.data(), data, size);
+
+    AcquireSRWLockExclusive(&g_ram_cache_lock);
+    RamCacheState& rc = GetRamCache();
+    if (rc.map.find(key) == rc.map.end()) {
+        while (!rc.order.empty() &&
+               (rc.map.size() >= kRamCacheMaxEntries || rc.total_bytes + size > kRamCacheMaxBytes)) {
+            const ShaderCacheKey evict_key = rc.order.front();
+            rc.order.pop_front();
+            const auto ev_it = rc.map.find(evict_key);
+            if (ev_it != rc.map.end()) {
+                if (rc.total_bytes >= ev_it->second.bytes.size()) {
+                    rc.total_bytes -= ev_it->second.bytes.size();
+                } else {
+                    rc.total_bytes = 0u;
+                }
+                rc.map.erase(ev_it);
+            }
+        }
+        rc.order.push_back(key);
+        auto ord_it = rc.order.end();
+        --ord_it;
+        rc.total_bytes += size;
+        rc.map.emplace(key, RamCacheEntry{std::move(copy), ord_it});
+    }
+    ReleaseSRWLockExclusive(&g_ram_cache_lock);
+}
+
+void RamCacheClear() {
+    AcquireSRWLockExclusive(&g_ram_cache_lock);
+    RamCacheState& rc = GetRamCache();
+    rc.map.clear();
+    rc.order.clear();
+    rc.total_bytes = 0u;
+    ReleaseSRWLockExclusive(&g_ram_cache_lock);
+}
+
+std::shared_ptr<eng::save::AsyncCommitSpool> GetOrCreateSpool() {
+    AcquireSRWLockShared(&g_spool_lock);
+    std::shared_ptr<eng::save::AsyncCommitSpool> sp = GetSpoolSlot();
+    ReleaseSRWLockShared(&g_spool_lock);
+    if (sp) return sp;
+
+    AcquireSRWLockExclusive(&g_spool_lock);
+    auto& slot = GetSpoolSlot();
+    if (!slot) {
+        slot = std::make_shared<eng::save::AsyncCommitSpool>(kAsyncSpoolMaxDepth);
+    }
+    sp = slot;
+    ReleaseSRWLockExclusive(&g_spool_lock);
+    return sp;
+}
 
 bool ReadModulePeIdentity(HMODULE hMod, uint32_t& out_timestamp, uint32_t& out_size_of_image) noexcept {
     out_timestamp = 0u;
@@ -143,8 +264,8 @@ void FeedStr(uint64_t& h1, uint64_t& h2, const char* s) noexcept {
 
 void StripTrailingSeparatorsW(wchar_t* buf, size_t& len) noexcept {
     while (len > 1u && buf[len - 1u] == L'\\') {
-        if (len == 3u && buf[1] == L':') break; // "X:\"
-        if (len == 7u && std::wcsncmp(buf, L"\\\\?\\", 4u) == 0 && buf[5] == L':') break; // "\\?\X:\"
+        if (len == 3u && buf[1] == L':') break;
+        if (len == 7u && std::wcsncmp(buf, L"\\\\?\\", 4u) == 0 && buf[5] == L':') break;
         buf[--len] = L'\0';
     }
 }
@@ -175,7 +296,6 @@ bool NormalizeCacheDirW(const wchar_t* raw_dir, wchar_t* out, size_t out_cap) no
         StripTrailingSeparatorsW(full_buf, full_len);
 
         if (full_len >= 2u && full_buf[0] == L'\\' && full_buf[1] == L'\\') {
-            // UNC path "\\server\share\..." -> "\\?\UNC\server\share\..."
             const size_t need = 8u + (full_len - 2u);
             if (need + 1u > out_cap || need + kMaxFileSuffixLen >= kBlobPathCap) return false;
             std::memcpy(out, L"\\\\?\\UNC\\", 8u * sizeof(wchar_t));
@@ -203,7 +323,6 @@ bool EnsureDirectoryTreeW(const wchar_t* dir) {
 
     size_t start_idx = 0u;
     if (std::wcsncmp(buf, L"\\\\?\\UNC\\", 8u) == 0) {
-        // Skip "\\?\UNC\server\share\"
         size_t pos = 8u;
         int slashes = 0;
         while (buf[pos] != L'\0' && slashes < 2) {
@@ -273,6 +392,63 @@ bool VerifyCacheDirWritableW(const wchar_t* norm_dir) {
     return (ok != FALSE) && (written == sizeof(probe_tag));
 }
 
+bool EnqueueAsyncShaderBlobWrite(const wchar_t* cache_dir,
+                                 const ShaderCacheKey& key,
+                                 const void* data,
+                                 size_t size) {
+    if (!cache_dir || !cache_dir[0] || !data || size == 0u || size > kMaxCachedBlobBytes) {
+        return false;
+    }
+    if (IsDllShutdownInProgress()) return false;
+
+    // Non-blocking backpressure guard: never stall the main/render thread if disk queue is saturated
+    // (the compiled blob is already resident in the in-RAM hot cache for this launch).
+    const uint32_t prev_pending = g_async_pending.fetch_add(1u, std::memory_order_acq_rel);
+    if (prev_pending >= static_cast<uint32_t>(kAsyncSpoolMaxDepth)) {
+        g_async_pending.fetch_sub(1u, std::memory_order_release);
+        return false;
+    }
+
+    wchar_t final_path[kBlobPathCap]{};
+    if (!BuildBlobPathW(cache_dir, key, final_path, _countof(final_path))) {
+        g_async_pending.fetch_sub(1u, std::memory_order_release);
+        return false;
+    }
+
+    std::shared_ptr<eng::save::AsyncCommitSpool> spool = GetOrCreateSpool();
+    if (!spool) {
+        g_async_pending.fetch_sub(1u, std::memory_order_release);
+        return false;
+    }
+
+    DiskBlobHeader hdr{};
+    hdr.magic         = kShaderCacheMagic;
+    hdr.version       = kShaderCacheVersion;
+    hdr.h1            = key.h1;
+    hdr.h2            = key.h2;
+    hdr.payload_bytes = static_cast<uint32_t>(size);
+    hdr.payload_crc32 = sig_engine::Crc32(data, size);
+
+    eng::save::SaveCommitRequest req{};
+    req.target_path = final_path;
+    req.mode        = eng::save::SaveCommitMode::AsyncBackground;
+
+    eng::save::SaveShardBuffer shard{};
+    shard.bytes.resize(sizeof(hdr) + size);
+    std::memcpy(shard.bytes.data(), &hdr, sizeof(hdr));
+    std::memcpy(shard.bytes.data() + sizeof(hdr), data, size);
+    req.payload.shards.push_back(std::move(shard));
+
+    req.on_complete = [size](bool ok, uint64_t) noexcept {
+        g_async_pending.fetch_sub(1u, std::memory_order_release);
+        if (ok) {
+            g_bytes_saved.fetch_add(static_cast<uint64_t>(size), std::memory_order_relaxed);
+        }
+    };
+
+    return spool->submit(std::move(req));
+}
+
 HRESULT WINAPI DetourD3DCompile(LPCVOID pSrcData,
                                 SIZE_T SrcDataSize,
                                 LPCSTR pSourceName,
@@ -318,8 +494,18 @@ HRESULT WINAPI DetourD3DCompile(LPCVOID pSrcData,
     const ShaderCacheKey key = ComputeShaderCacheKey(
         pSrcData, static_cast<size_t>(SrcDataSize), pEntrypoint, pTarget, Flags1, Flags2, pDefines);
 
+    // Fast path 1: SRW-shared in-RAM hot cache (zero disk I/O for duplicate D3DCompile calls).
     std::vector<uint8_t> cached;
-    if (LoadCachedShaderBlob(local_cache_dir, key, cached) && !cached.empty()) {
+    bool hit = RamCacheLookup(key, cached);
+    if (!hit) {
+        // Fast path 2: atomic CRC32-validated disk cache; promote hits into RAM hot cache.
+        if (LoadCachedShaderBlob(local_cache_dir, key, cached) && !cached.empty()) {
+            RamCacheInsert(key, cached.data(), cached.size());
+            hit = true;
+        }
+    }
+
+    if (hit && !cached.empty()) {
         MiniD3DBlob* blob = nullptr;
         if (SUCCEEDED(create_blob(cached.size(), &blob)) && blob && blob->lpVtbl) {
             void* dst = blob->lpVtbl->GetBufferPointer(blob);
@@ -341,9 +527,8 @@ HRESULT WINAPI DetourD3DCompile(LPCVOID pSrcData,
         const void* ptr = (*ppCode)->lpVtbl->GetBufferPointer(*ppCode);
         const SIZE_T sz = (*ppCode)->lpVtbl->GetBufferSize(*ppCode);
         if (ptr && sz > 0u && sz <= kMaxCachedBlobBytes) {
-            if (SaveCachedShaderBlob(local_cache_dir, key, ptr, static_cast<size_t>(sz))) {
-                g_bytes_saved.fetch_add(static_cast<uint64_t>(sz), std::memory_order_relaxed);
-            }
+            RamCacheInsert(key, ptr, static_cast<size_t>(sz));
+            EnqueueAsyncShaderBlobWrite(local_cache_dir, key, ptr, static_cast<size_t>(sz));
         }
     }
     return hr;
@@ -481,7 +666,7 @@ bool InitD3DShaderCache(const ShaderCacheConfig& cfg) {
     if (!EnsureDirectoryTreeW(norm_dir)) return false;
     if (!VerifyCacheDirWritableW(norm_dir)) {
         if (cfg.log_path && cfg.log_path[0]) {
-            eng::log::AppendLinePath(cfg.log_path, "[shader_cache] Cache directory not writable — shader cache disabled");
+            eng::log::AppendLinePath(cfg.log_path, "[shader_cache] Cache directory not writable - shader cache disabled");
         }
         return false;
     }
@@ -493,10 +678,15 @@ bool InitD3DShaderCache(const ShaderCacheConfig& cfg) {
         if (st == 2) {
             // Already hooked: refresh config & re-enable WITHOUT re-hooking IAT over &DetourD3DCompile!
             AcquireSRWLockExclusive(&g_cfg_lock);
+            const bool dir_changed = (std::wcscmp(g_cache_dir, norm_dir) != 0);
             std::memcpy(g_cache_dir, norm_dir, sizeof(g_cache_dir));
             ReleaseSRWLockExclusive(&g_cfg_lock);
-            g_compiler_salt.store(salt, std::memory_order_release);
+            const uint64_t prev_salt = g_compiler_salt.exchange(salt, std::memory_order_acq_rel);
+            if (dir_changed || prev_salt != salt) {
+                RamCacheClear();
+            }
             g_d3d_create_blob.store(pCreateBlob, std::memory_order_release);
+            (void)GetOrCreateSpool();
             g_active.store(true, std::memory_order_release);
             return true;
         }
@@ -539,7 +729,6 @@ bool InitD3DShaderCache(const ShaderCacheConfig& cfg) {
         return false;
     }
     if (cur_slot_val == reinterpret_cast<void*>(&DetourD3DCompile)) {
-        // Defensive guard against hooking over ourselves.
         if (g_orig_d3d_compile.load(std::memory_order_acquire) != nullptr) {
             init_guard.committed = true;
             g_active.store(true, std::memory_order_release);
@@ -580,6 +769,7 @@ bool InitD3DShaderCache(const ShaderCacheConfig& cfg) {
         g_orig_d3d_compile.store(reinterpret_cast<FnD3DCompile>(prev_slot_val), std::memory_order_release);
     }
 
+    (void)GetOrCreateSpool();
     init_guard.committed = true;
     g_active.store(true, std::memory_order_release);
     g_init_state.store(2, std::memory_order_release);
@@ -594,6 +784,19 @@ bool InitD3DShaderCache(const ShaderCacheConfig& cfg) {
 
 void ShutdownD3DShaderCache() {
     g_active.store(false, std::memory_order_release);
+
+    std::shared_ptr<eng::save::AsyncCommitSpool> spool;
+    AcquireSRWLockExclusive(&g_spool_lock);
+    spool = std::move(GetSpoolSlot());
+    ReleaseSRWLockExclusive(&g_spool_lock);
+
+    const bool terminating = IsDllShutdownInProgress();
+    if (spool) {
+        spool->shutdown(terminating);
+    }
+    if (!terminating) {
+        RamCacheClear();
+    }
 }
 
 ShaderCacheStats GetD3DShaderCacheStats() noexcept {

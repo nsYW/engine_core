@@ -177,11 +177,9 @@ bool ResolveDumpDirW(const wchar_t* requested, wchar_t* out, size_t cap) noexcep
 }
 
 void WriteCrashDumpOnHelperThread() noexcept {
-    // 1. Flush buffered async logs immediately so diagnostic breadcrumbs survive process termination.
     eng::log::NotifyProcessTerminating();
     eng::log::FlushAll();
 
-    // 2. Ensure target directory exists and build <dir>\<prefix>_<pid>_<YYYYMMDD_HHMMSS>.dmp.
     EnsureDirectoryTreeW(g_dump_dir);
 
     SYSTEMTIME st{};
@@ -202,7 +200,6 @@ void WriteCrashDumpOnHelperThread() noexcept {
         return;
     }
 
-    // 3. Dynamically load dbghelp.dll and invoke MiniDumpWriteDump on this healthy standby stack.
     HMODULE hDbgHelp = LoadLibraryW(L"dbghelp.dll");
     if (!hDbgHelp) {
         return;
@@ -269,7 +266,6 @@ DWORD WINAPI CrashDumpWorkerProc(LPVOID) {
             }
             break;
         }
-        // Stop event signaled or wait failed -> exit standby thread cleanly.
         break;
     }
     return 0;
@@ -318,12 +314,11 @@ bool InstallCrashDumpHandler(const CrashDumpConfig& cfg) noexcept {
     g_chain_previous = cfg.chain_previous;
     g_dump_triggered.clear(std::memory_order_release);
 
-    // Pre-create dump directory outside crash context so standby thread does minimal work.
     EnsureDirectoryTreeW(g_dump_dir);
 
-    g_crash_event = CreateEventW(nullptr, FALSE, FALSE, nullptr); // auto-reset
-    g_stop_event  = CreateEventW(nullptr, TRUE,  FALSE, nullptr); // manual-reset
-    g_done_event  = CreateEventW(nullptr, TRUE,  FALSE, nullptr); // manual-reset
+    g_crash_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    g_stop_event  = CreateEventW(nullptr, TRUE,  FALSE, nullptr);
+    g_done_event  = CreateEventW(nullptr, TRUE,  FALSE, nullptr);
     if (!g_crash_event || !g_stop_event || !g_done_event) {
         if (g_crash_event) { CloseHandle(g_crash_event); g_crash_event = nullptr; }
         if (g_stop_event)  { CloseHandle(g_stop_event);  g_stop_event  = nullptr; }

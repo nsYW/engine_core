@@ -24,6 +24,8 @@ struct CpuTopologyInfo {
     uint32_t lpe_cpu_set_count  = 0;
     bool     has_waitpkg        = false;
     uint64_t tsc_khz            = 0;
+    uint32_t ccd_count          = 1u;
+    uint32_t ccd_logical_count  = 0u;
 };
 
 using CpuTopology = CpuTopologyInfo;
@@ -33,16 +35,13 @@ struct WorkerCapRecommendation {
     uint32_t low_workers    = 0;
 };
 
-// Detects L3 cache / hybrid P+E / LP-E / Proton / BMI2 / LargePages and disables Win11 EcoQoS.
-// Safe to call during startup (no threads spawned, no loader-lock unsafe calls).
+// Loader-Lock safe: detects topology/LargePages and disables Win11 EcoQoS without spawning threads.
 void InitOsTune();
 
-// Dynamically resolves SetProcessInformation (Win7-safe IAT) to disable Win11 ProcessPowerThrottling
-// (EcoQoS + IGNORE_TIMER_RESOLUTION) and boosts process priority to ABOVE_NORMAL_PRIORITY_CLASS
-// so background/minimized Speed-5 runs do not suffer timer/EcoQoS/foreground-boost starvation.
+// Dynamically resolves SetProcessInformation (Win7-safe) to disable EcoQoS/timer throttling and boost priority.
 bool DisableBackgroundTimerThrottleAndBoostPriority() noexcept;
 
-// Lazily requests SeLockMemoryPrivilege outside DllMain (safe from Loader-Lock RPC/sechost issues).
+// Lazily requests SeLockMemoryPrivilege outside DllMain (avoids Loader-Lock RPC/sechost stalls).
 bool   EnsureLargePagesPrivilege();
 bool   CanUseLargePages();
 size_t GetLargePageMinBytes();
@@ -63,23 +62,90 @@ uint64_t GetPerfAffinityMask();
 
 uint32_t GetRecommendedParForWorkers();
 
-// Reserves 1 P-Core for Main Thread on hybrid/asymmetric CPUs (perf_cpu_set_count >= 5)
-// to prevent P-Core worker preemption of the simulation main loop.
+// Topology-calibrated USL optimal worker solver; coherence_beta_override > 0 overrides calibrated beta.
+uint32_t ComputeUslOptimalWorkers(const CpuTopologyInfo& topo,
+                                  double serial_alpha = 0.06,
+                                  double coherence_beta_override = 0.0) noexcept;
+
+// Online Joseph-form Weighted RLS USL identifier with 1-in-16 paired delta=2 probing and 8% cliff abort.
+class OnlineUslIdentifier {
+public:
+    static constexpr uint32_t kMaxDim           = 4u;
+    static constexpr uint32_t kProbePeriod      = 16u;
+    static constexpr uint32_t kProbeDelta       = 2u;
+    static constexpr double   kCliffAbortRatio  = 1.08;
+    static constexpr double   kConvergenceSdThr = 0.5;
+
+    OnlineUslIdentifier() noexcept = default;
+    explicit OnlineUslIdentifier(const CpuTopologyInfo& topo,
+                                 double serial_alpha = 0.06,
+                                 double coherence_beta_override = 0.0) noexcept;
+
+    void Init(const CpuTopologyInfo& topo,
+              double serial_alpha = 0.06,
+              double coherence_beta_override = 0.0) noexcept;
+    void Reset() noexcept;
+
+    void SetECoreSpeedRatio(double rho) noexcept;
+
+    [[nodiscard]] uint32_t SuggestNextConcurrency() noexcept;
+
+    void RecordEpochTiming(uint32_t workers, double epoch_time) noexcept;
+
+    [[nodiscard]] uint32_t RecommendedWorkers() const noexcept { return recommended_n_; }
+    [[nodiscard]] double   EstimatedOptimalN() const noexcept { return n_star_est_; }
+    [[nodiscard]] double   OptimalNStdDev() const noexcept { return n_star_sd_; }
+    [[nodiscard]] bool     IsConverged() const noexcept { return converged_; }
+    [[nodiscard]] uint32_t SafeUpperBound() const noexcept { return safe_upper_n_; }
+    [[nodiscard]] uint32_t SampleCount() const noexcept { return sample_count_; }
+    [[nodiscard]] uint32_t ParameterDim() const noexcept { return dim_; }
+    void GetPsi(double out_psi[4]) const noexcept;
+
+private:
+    [[nodiscard]] double EffectiveWork(uint32_t n) const noexcept;
+    void BuildCenteredFeatures(uint32_t n, double out_phi[kMaxDim]) const noexcept;
+    void InitializePriorState(uint32_t first_n, double first_time) noexcept;
+    void RecomputeOptimalAndSd() noexcept;
+
+    CpuTopologyInfo topo_{};
+    double   prior_alpha_       = 0.06;
+    double   prior_beta_        = 0.0065;
+    double   prior_delta_beta_  = 0.0;
+    double   rho_               = 0.62;
+    uint32_t dim_               = 3u;
+    uint32_t perf_avail_        = 1u;
+    uint32_t ccd_nc_            = 0u;
+    uint32_t max_n_             = 1u;
+    uint32_t safe_upper_n_      = 1u;
+    uint32_t center_n_          = 1u;
+    uint32_t recommended_n_     = 1u;
+    bool     hybrid_weighted_   = false;
+    bool     dual_ccd_          = false;
+    bool     scale_initialized_ = false;
+    bool     converged_         = false;
+
+    double   theta_[kMaxDim]{};
+    double   cov_[kMaxDim][kMaxDim]{};
+    double   baseline_time_     = 0.0;
+    double   norm_innov_sq_sum_ = 0.0;
+    double   n_star_est_        = 1.0;
+    double   n_star_sd_         = 99.0;
+    uint64_t seen_arms_mask_    = 0ULL;
+    uint32_t sample_count_      = 0u;
+    uint32_t epoch_counter_     = 0u;
+    uint32_t probe_phase_       = 0u; // 0=idle, 1=probe_low, 2=probe_high
+    uint32_t probe_anchor_n_    = 1u;
+    uint32_t drift_streak_      = 0u;
+};
+
+// Reserves 1 P-Core for the main thread when perf_cpu_set_count >= 5.
 int32_t ComputeSafeNormalWorkerCap(const CpuTopologyInfo& topo);
 
-// Multi-architecture topology-aware worker cap recommendation:
-// - Asymmetric dual-CCD X3D (is_asymmetric_l3): max(1, perf_logical - 1) inside 96MB V-Cache CCD0
-// - Intel Hybrid P+E unified L3 (is_hybrid_p_e): min(16, total_non_lpe - 1) (e.g. 7P + 9E = 16)
-// - AMD Single-CCD 96MB X3D (!is_asymmetric_l3 && !is_hybrid_p_e && max_l3_kb >= 65536 && logical <= 16): min(14, logical - 2)
-// - AMD Dual-CCD symmetric non-X3D (logical > 16 && !is_hybrid_p_e && !is_asymmetric_l3): 12
-// - General fallback: min(12, max(1, logical - 1))
-// - Low-priority workers: min(2, requested_low)
 WorkerCapRecommendation RecommendOptimalWorkers(const CpuTopologyInfo& topo,
                                                 uint32_t requested_normal,
                                                 uint32_t requested_low) noexcept;
 
-// Returns true on hybrid P+E, asymmetric-L3 X3D, or Steam Deck where active worker
-// spin-hold steals P-Core / power budget from the serial main thread.
+// True on hybrid/asymmetric-L3/Steam Deck topologies where worker spin-hold starves the main thread.
 bool ShouldDisableWorkerSpinHold(const CpuTopologyInfo& topo);
 
 const CpuTopologyInfo& GetTopologyInfo();

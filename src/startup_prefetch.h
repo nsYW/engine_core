@@ -35,13 +35,7 @@ struct PrefetchStats {
     uint64_t elapsed_us       = 0u;
 };
 
-// Playset-keyed startup access recorder and parallel OS page-cache / RAM prefetcher.
-//
-// Thread-safety & DLL lifecycle:
-// - Construction never spawns threads (safe inside DllMain / static initialization).
-// - Recording uses a lock-free stop gate so post-startup runtime I/O incurs zero lock overhead.
-// - Manifest persistence uses atomic sibling temp-file write + MoveFileExW with bounded backoff.
-// - Destructor checks RtlDllShutdownInProgress() to avoid OS Loader Lock deadlocks on process exit.
+// DllMain-safe construction (spawns no threads); destructor checks RtlDllShutdownInProgress() to avoid Loader Lock deadlocks.
 class StartupPrefetchEngine {
 public:
     static constexpr uint32_t kManifestMagic          = 0x50465345u; // "ESFP"
@@ -58,54 +52,40 @@ public:
     StartupPrefetchEngine(const StartupPrefetchEngine&) = delete;
     StartupPrefetchEngine& operator=(const StartupPrefetchEngine&) = delete;
 
-    // Normalizes a Windows path ('\\' -> '/', ASCII lowercase, strip "./").
-    // Returns empty string for empty or malformed paths.
     static std::wstring normalize_path(std::wstring_view raw_path);
 
-    // Returns true if the path belongs to a volatile/dynamic directory or extension
-    // (e.g. save games, logs, cache, shadercache, crashes, dumps, .tmp, .log, .dmp).
     static bool is_dynamic_path(std::wstring_view path) noexcept;
 
-    // Records a file accessed during startup. Deduplicates normalized paths, ignores dynamic
-    // paths, and enforces the configured max_entries cap.
     bool record_access(std::wstring_view path, uint64_t file_size = 0u);
 
-    // Freezes recording once startup finishes so runtime saves/logs are never captured.
     void stop_recording() noexcept;
 
-    // Clears recorded paths and sets the recording state.
     void reset_recording(bool active = true);
 
     bool   is_recording() const noexcept;
     size_t recorded_count() const noexcept;
     std::vector<std::wstring> snapshot_recorded_paths() const;
 
-    // Atomically persists recorded paths for playset_hash via sibling temp + MoveFileExW.
     bool save_manifest(const std::wstring& manifest_path, uint64_t playset_hash) const;
 
-    // Validates magic, version, playset_hash, size bounds (<= 32 MiB), and FNV-1a checksum
-    // before reserving or allocating out_paths.
+    // Validates header, size bounds (<= 32 MiB), and FNV-1a checksum before allocating out_paths.
     static bool load_manifest(
         const std::wstring&        manifest_path,
         uint64_t                   expected_playset_hash,
         std::vector<std::wstring>& out_paths);
 
-    // Launches parallel background prefetching of paths into OS page cache / RAM.
-    // Honors max_total_bytes budget and optional DeterministicPool (caller must wait/cancel
-    // before destroying pool). Returns false if a prefetch run is already active or cannot start.
+    // Caller must wait/cancel before destroying optional `pool`.
     bool launch_prefetch(
         std::vector<std::wstring>    paths,
         uint32_t                     max_threads     = kDefaultMaxThreads,
         uint64_t                     max_total_bytes = kDefaultMaxTotalBytes,
         eng::par::DeterministicPool* pool            = nullptr);
 
-    // Cancels any active prefetch run and joins all worker threads.
     void cancel_and_join();
 
-    // Waits for any active prefetch run to complete and joins all worker threads.
     void wait_complete();
 
-    // Pass process_terminating=true only during DllMain(DLL_PROCESS_DETACH, lpvReserved != nullptr).
+    // Pass process_terminating=true only in DllMain(DLL_PROCESS_DETACH, lpvReserved != nullptr).
     void shutdown(bool process_terminating = false);
 
     bool          is_running() const noexcept;
