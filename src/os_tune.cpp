@@ -1240,4 +1240,49 @@ const CpuTopologyInfo& GetTopologyInfo() {
     return g_topo;
 }
 
+namespace {
+using FnGetDoubleClickTime = UINT(WINAPI*)();
+FnGetDoubleClickTime  g_orig_get_dblclick  = nullptr;
+std::atomic<uint64_t> g_dblclick_next_tick{0ULL};
+std::atomic<uint32_t> g_dblclick_cached_ms{500u};
+uint64_t              g_dblclick_ttl_ms    = 5000ULL;
+
+UINT WINAPI DetourGetDoubleClickTimeCached() noexcept {
+    const uint64_t now = GetTickCount64();
+    if (now < g_dblclick_next_tick.load(std::memory_order_relaxed)) {
+        return static_cast<UINT>(g_dblclick_cached_ms.load(std::memory_order_relaxed));
+    }
+    const UINT v = g_orig_get_dblclick ? g_orig_get_dblclick() : 500u;
+    g_dblclick_cached_ms.store(static_cast<uint32_t>(v), std::memory_order_relaxed);
+    g_dblclick_next_tick.store(now + g_dblclick_ttl_ms, std::memory_order_release);
+    return v;
+}
+} // namespace
+
+bool InstallGetDoubleClickTimeIatCache(uintptr_t host_base,
+                                       uint32_t iat_rva,
+                                       uint64_t ttl_ms) noexcept {
+    if (!host_base || !iat_rva) return false;
+    auto** slot = reinterpret_cast<void**>(host_base + iat_rva);
+    DWORD old_prot = 0;
+    if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old_prot)) {
+        return false;
+    }
+    void* prev = *slot;
+    if (!prev) {
+        DWORD dummy = 0;
+        VirtualProtect(slot, sizeof(void*), old_prot, &dummy);
+        return false;
+    }
+    g_dblclick_ttl_ms   = ttl_ms ? ttl_ms : 5000ULL;
+    g_orig_get_dblclick = reinterpret_cast<FnGetDoubleClickTime>(prev);
+    const UINT init_v   = g_orig_get_dblclick();
+    g_dblclick_cached_ms.store(static_cast<uint32_t>(init_v), std::memory_order_relaxed);
+    g_dblclick_next_tick.store(GetTickCount64() + g_dblclick_ttl_ms, std::memory_order_release);
+    *slot = reinterpret_cast<void*>(&DetourGetDoubleClickTimeCached);
+    DWORD dummy = 0;
+    VirtualProtect(slot, sizeof(void*), old_prot, &dummy);
+    return true;
+}
+
 }

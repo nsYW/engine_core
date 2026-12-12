@@ -155,6 +155,10 @@ inline bool IsAsymmetricTopology() {
     return t.is_hybrid_p_e || t.is_asymmetric_l3 || t.has_soc_lpe;
 }
 
+bool InstallGetDoubleClickTimeIatCache(uintptr_t host_base,
+                                       uint32_t iat_rva,
+                                       uint64_t ttl_ms = 5000ULL) noexcept;
+
 }
 
 
