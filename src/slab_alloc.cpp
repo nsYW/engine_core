@@ -190,8 +190,9 @@ void ConfigureMimalloc() {
     mi_process_init();
 
     const bool low_ram = eng::cpu::IsLowRamMachine();
-    mi_option_set(mi_option_eager_commit, low_ram ? 0 : 1);
-    mi_option_set(mi_option_purge_delay, low_ram ? 10 : 2000);
+    // On-demand slice commit prevents multi-GB per-thread virtual commit spikes (20GB+ on 28T mods).
+    mi_option_set(mi_option_eager_commit, 0);
+    mi_option_set(mi_option_purge_delay, low_ram ? 10 : 200);
     mi_option_set(mi_option_show_errors, 0);
     mi_option_set(mi_option_show_stats, 0);
     mi_option_set(mi_option_verbose, 0);
@@ -317,10 +318,9 @@ bool InitSlabAllocator(const SlabBinding& binding, const char* log_path) {
     init_guard.committed = true;
     g_init_state.store(2, std::memory_order_release);
     char msg[240];
-    sprintf_s(msg, "  [IAT+RtlShield %s] Microsoft mimalloc v2.1.9 (eager_commit=%d, purge=%dms, W^X RX tramp, %s ntdll shield) : OK",
+    sprintf_s(msg, "  [IAT+RtlShield %s] Microsoft mimalloc v2.1.9 (eager_commit=0, purge=%dms, W^X RX tramp, %s ntdll shield) : OK",
               binding.log_tag ? binding.log_tag : "engine",
-              eng::cpu::IsLowRamMachine() ? 0 : 1,
-              eng::cpu::IsLowRamMachine() ? 10 : 2000,
+              eng::cpu::IsLowRamMachine() ? 10 : 200,
               g_ntdll_tramp_near ? "5B-near" : "14B-abs");
     AppendLog(log_path, msg);
     return true;

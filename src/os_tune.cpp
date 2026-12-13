@@ -655,17 +655,25 @@ UslTopologyModel BuildUslTopologyModel(const CpuTopologyInfo& topo,
         m.max_n         = (logical > 1u) ? (logical - 1u) : 1u;
         m.has_ccd_cliff = true;
     } else if (topo.is_hybrid_p_e) {
-        // Intel Hybrid P+E unified L3 (excludes zero-L3 SoC LP-E cores; E-core speed ratio rho = 0.62).
-        // Calibrated so Arrow Lake 8P+16E (P_avail=7, E=16) peaks at 7P + 9E = 16.
+        // Unified-L3 Hybrid P+E (Intel 12-14th gen HT, Arrow Lake non-HT, AMD Zen4c/5c):
+        // Count physical P-cores when E-cores exist so HT P-core systems (e.g. 14700K 8P/16T+12E)
+        // allocate 7 uncontested P-cores + 9 E-cores = 16 physical cores instead of cramming 15
+        // workers onto 8 HT P-cores while leaving all 12 E-cores idle.
         m.beta = 0.00175;
-        const uint32_t non_lpe_from_sets = topo.perf_cpu_set_count + topo.bg_cpu_set_count;
+        const uint32_t perf_units = (topo.bg_phys_cores > 0u && topo.perf_phys_cores > 0u)
+            ? topo.perf_phys_cores
+            : topo.perf_cpu_set_count;
+        const uint32_t bg_units = (topo.bg_phys_cores > 0u)
+            ? topo.bg_phys_cores
+            : topo.bg_cpu_set_count;
+        const uint32_t non_lpe_from_sets = perf_units + bg_units;
         const uint32_t total_non_lpe = (non_lpe_from_sets > 0u)
             ? non_lpe_from_sets
             : ((logical > topo.lpe_cpu_set_count) ? (logical - topo.lpe_cpu_set_count) : logical);
         m.max_n = (total_non_lpe > 1u) ? (total_non_lpe - 1u) : 1u;
-        if (topo.perf_cpu_set_count > 0u) {
-            m.perf_avail      = (topo.perf_cpu_set_count > 1u) ? (topo.perf_cpu_set_count - 1u) : 1u;
-            m.hybrid_weighted = (topo.bg_cpu_set_count > 0u);
+        if (perf_units > 0u) {
+            m.perf_avail      = (perf_units > 1u) ? (perf_units - 1u) : 1u;
+            m.hybrid_weighted = (bg_units > 0u);
         } else if (total_non_lpe > 2u) {
             m.perf_avail      = std::max<uint32_t>(1u, total_non_lpe / 3u);
             m.hybrid_weighted = (m.max_n > m.perf_avail);
@@ -1188,10 +1196,15 @@ int32_t ComputeSafeNormalWorkerCap(const CpuTopologyInfo& topo) {
     const uint32_t usl_opt = ComputeUslOptimalWorkers(topo);
     const bool asym = topo.is_hybrid_p_e || topo.is_asymmetric_l3 || topo.has_soc_lpe;
     if (asym && topo.perf_cpu_set_count >= 2u) {
-        // Reserve 1 P-Core for Main Thread when >= 5 perf threads exist (e.g., 8P -> 7 P-core slots + 1 Main)
-        const uint32_t perf_budget = (topo.perf_cpu_set_count >= 5u)
-            ? (topo.perf_cpu_set_count - 1u)
+        // On hybrid P+E CPUs with real E-cores (e.g. 14700K 8P/16T+12E), cap P-core slots to
+        // physical P-cores - 1 (7) so Main Thread gets an uncontested physical P-core and excess
+        // normal workers spill cleanly onto E-cores instead of thrashing P-core SMT.
+        const uint32_t perf_units = (topo.is_hybrid_p_e && topo.bg_phys_cores > 0u && topo.perf_phys_cores >= 2u)
+            ? topo.perf_phys_cores
             : topo.perf_cpu_set_count;
+        const uint32_t perf_budget = (perf_units >= 5u)
+            ? (perf_units - 1u)
+            : perf_units;
         const uint32_t capped = std::min<uint32_t>(usl_opt, perf_budget);
         return std::clamp<int32_t>(static_cast<int32_t>(capped), 4, 16);
     }
