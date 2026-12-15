@@ -22,6 +22,7 @@ constexpr size_t kLeafWrapperCodeLen      = 0x6Fu; // 111 bytes (ENDBR64 + prolo
 constexpr size_t kMaxLeafWrappersPerChunk = (kChunkSize - kLeafChunkUnwindResv) / kLeafWrapperStride;
 constexpr size_t kMaxPoolChunks           = 64;
 constexpr size_t kMaxHooks                = 8192;
+constexpr size_t kMaxHookConflicts        = 64;
 constexpr size_t kMaxColdChunkModules     = 32;
 
 constexpr unsigned char kEndbr64Bytes[4] = { 0xF3u, 0x0Fu, 0x1Eu, 0xFAu };
@@ -177,10 +178,55 @@ struct PoolChunk {
 
 PoolChunk  g_chunks[kMaxPoolChunks]{};
 size_t     g_chunk_count = 0;
-HookRecord g_hooks[kMaxHooks]{};
-uint32_t   g_hook_owner_tid[kMaxHooks]{};
-uintptr_t  g_hook_entry_addr[kMaxHooks]{}; // Original pre-CET-shift entry address for UninstallPatchByTarget
-size_t     g_hook_count = 0;
+HookRecord   g_hooks[kMaxHooks]{};
+uint32_t     g_hook_owner_tid[kMaxHooks]{};
+uintptr_t    g_hook_entry_addr[kMaxHooks]{}; // Original pre-CET-shift entry address for UninstallPatchByTarget
+size_t       g_hook_count = 0;
+HookConflict g_conflicts[kMaxHookConflicts]{};
+size_t       g_conflict_stored = 0;
+size_t       g_conflict_total  = 0;
+
+inline bool RangesOverlap(uintptr_t a_beg, size_t a_len,
+                          uintptr_t b_beg, size_t b_len) noexcept {
+    if (a_len == 0u || b_len == 0u) return false;
+    if (a_beg <= b_beg) {
+        return static_cast<size_t>(b_beg - a_beg) < a_len;
+    }
+    return static_cast<size_t>(a_beg - b_beg) < b_len;
+}
+
+inline size_t ActiveRecordSpanLen(const HookRecord& rec) noexcept {
+    return (rec.kind == HookKind::PtrSlot || rec.kind == HookKind::VTableAtomic)
+               ? sizeof(void*)
+               : rec.patch_len;
+}
+
+inline const HookRecord* FindOverlappingActiveHookLocked(uintptr_t req_addr, size_t req_len) noexcept {
+    for (size_t i = 0; i < g_hook_count; ++i) {
+        const HookRecord& rec = g_hooks[i];
+        if (!rec.active) continue;
+        if (RangesOverlap(req_addr, req_len, rec.target_addr, ActiveRecordSpanLen(rec))) {
+            return &rec;
+        }
+    }
+    return nullptr;
+}
+
+inline bool RejectIfOverlapsActiveLocked(const char* name, uintptr_t req_addr, size_t req_len) noexcept {
+    const HookRecord* existing = FindOverlappingActiveHookLocked(req_addr, req_len);
+    if (!existing) return false;
+    ++g_conflict_total;
+    if (g_conflict_stored < kMaxHookConflicts) {
+        HookConflict& cf = g_conflicts[g_conflict_stored++];
+        cf.rejected_name = name ? name : "<unnamed>";
+        cf.existing_name = existing->name ? existing->name : "<unnamed>";
+        cf.rejected_addr = req_addr;
+        cf.rejected_len  = req_len;
+        cf.existing_addr = existing->target_addr;
+        cf.existing_len  = ActiveRecordSpanLen(*existing);
+    }
+    return true;
+}
 
 inline HookRecord& AllocHookRecordLocked(uintptr_t orig_entry_addr = 0u) noexcept {
     const size_t idx = g_hook_count++;
@@ -1392,6 +1438,7 @@ bool InstallInlineAutoInternal(const char* name,
 
     const size_t probe_len = (near_len >= 5 && near_len <= 28) ? near_len : abs_len;
     if (probe_len < 5 || probe_len > 32) return false;
+    if (RejectIfOverlapsActiveLocked(name, patch_addr, probe_len)) return false;
 
     const size_t max_possible_len = (abs_len > near_len) ? abs_len : near_len;
     const bool allow_far_fallback = (abs_len >= 14u && abs_len <= 32u);
@@ -1429,6 +1476,10 @@ bool InstallInlineAutoInternal(const char* name,
                 if (!in_batch) SealNearPoolLocked();
                 return false;
             }
+        }
+        if (actual_len > probe_len && RejectIfOverlapsActiveLocked(name, patch_addr, actual_len)) {
+            if (!in_batch) SealNearPoolLocked();
+            return false;
         }
 
         unsigned char orig_bytes[32]{};
@@ -1601,12 +1652,14 @@ bool InstallRawNear5Jump(const char* name,
     if (g_hook_count >= kMaxHooks) return false;
 
     unsigned char cur_bytes[32]{};
-    if (!SafeReadBytes(target_addr, cur_bytes, len) || memcmp(cur_bytes, expected, len) != 0) return false;
+    if (!SafeReadBytes(target_addr, cur_bytes, len)) return false;
 
     const size_t cet_off = sig_x64::ResolveCetSafePatchOffset(cur_bytes, len);
     if (cet_off > 0u && len < cet_off + 5u) return false;
     const uintptr_t patch_addr = target_addr + cet_off;
     const size_t    patch_len  = len - cet_off;
+    if (RejectIfOverlapsActiveLocked(name, patch_addr, patch_len)) return false;
+    if (memcmp(cur_bytes, expected, len) != 0) return false;
     const unsigned char* patch_cur = cur_bytes + cet_off;
 
     {
@@ -1650,7 +1703,7 @@ bool InstallRawNear5Jump(const char* name,
         rec.target_addr      = patch_addr;
         rec.trampoline       = stub_target;
         rec.patch_len        = patch_len;
-        memcpy(rec.orig_bytes, expected + cet_off, patch_len);
+        memcpy(rec.orig_bytes, patch_cur, patch_len);
         rec.active           = true;
         rec.pinned_permanent = false;
     }
@@ -1682,6 +1735,7 @@ bool InstallPtrSlotPatch(const char* name,
     if (!slot_addr || !new_ptr) return false;
     RegistryLockGuard lock;
     if (g_hook_count >= kMaxHooks) return false;
+    if (RejectIfOverlapsActiveLocked(name, slot_addr, sizeof(void*))) return false;
 
     void* cur = nullptr;
     if (!SafeReadBytes(slot_addr, &cur, sizeof(cur))) return false;
@@ -1767,6 +1821,9 @@ bool InstallVTableHookMulti(const char* name,
     if (!slot_addrs || slot_count == 0 || !detour_fn || !out_orig) return false;
     RegistryLockGuard lock;
     for (size_t i = 0; i < slot_count; ++i) {
+        if (RejectIfOverlapsActiveLocked(name, slot_addrs[i], sizeof(void*))) return false;
+    }
+    for (size_t i = 0; i < slot_count; ++i) {
         if (!CheckVTableSlot(slot_addrs[i], expected_fn)) return false;
     }
     *out_orig = reinterpret_cast<void*>(expected_fn);
@@ -1808,13 +1865,15 @@ bool InstallHookNear5(const char* name,
     if (g_hook_count >= kMaxHooks) return false;
 
     unsigned char cur_bytes[32]{};
-    if (!SafeReadBytes(target_addr, cur_bytes, verify_len) || memcmp(cur_bytes, expected_full, verify_len) != 0) return false;
+    if (!SafeReadBytes(target_addr, cur_bytes, verify_len)) return false;
 
     // Intel CET ENDBR64 preservation: shift patch site past leading F3 0F 1E FA.
     const size_t cet_off = sig_x64::ResolveCetSafePatchOffset(cur_bytes, near_len);
     if (cet_off > 0u && near_len < cet_off + 5u) return false;
     const uintptr_t patch_addr      = target_addr + cet_off;
     const size_t    actual_near_len = near_len - cet_off;
+    if (RejectIfOverlapsActiveLocked(name, patch_addr, actual_near_len)) return false;
+    if (memcmp(cur_bytes, expected_full, verify_len) != 0) return false;
     const unsigned char* patch_cur  = cur_bytes + cet_off;
     auto* target = reinterpret_cast<unsigned char*>(patch_addr);
 
@@ -1883,7 +1942,7 @@ bool InstallHookNear5(const char* name,
         rec.target_addr      = patch_addr;
         rec.trampoline       = tramp_rx;
         rec.patch_len        = actual_near_len;
-        memcpy(rec.orig_bytes, expected_full + cet_off, actual_near_len);
+        memcpy(rec.orig_bytes, patch_cur, actual_near_len);
         rec.active           = true;
         rec.pinned_permanent = false;
         committed_ok = true;
@@ -1912,6 +1971,7 @@ bool InstallCodeBytesPatch(const char* name,
     if (!target_addr || !patch_bytes || len == 0 || len > 32) return false;
     RegistryLockGuard lock;
     if (g_hook_count >= kMaxHooks) return false;
+    if (RejectIfOverlapsActiveLocked(name, target_addr, len)) return false;
 
     unsigned char cur_bytes[32]{};
     if (!SafeReadBytes(target_addr, cur_bytes, len)) return false;
@@ -2059,6 +2119,10 @@ bool InstallInlineVerified(const char* name,
         if (InstallInlineAutoInternal(name, target_addr, patch_addr, near_len, 0u,
                                       detour_fn, out_orig, out_used_near5, pinned_permanent)) {
             return true;
+        }
+        RegistryLockGuard lock;
+        if (FindOverlappingActiveHookLocked(patch_addr, near_len) != nullptr) {
+            return false;
         }
     }
 
@@ -2279,7 +2343,21 @@ HookStats GetHookStats() {
         if (!g_chunks[i].is_rx) { all_rx = false; break; }
     }
     st.pool_is_wx_sealed = all_rx;
+    st.duplicate_rejected = g_conflict_total;
     return st;
+}
+
+size_t GetHookConflictCount() {
+    RegistryLockGuard lock;
+    return g_conflict_stored;
+}
+
+bool GetHookConflict(size_t index, HookConflict* out) {
+    if (!out) return false;
+    RegistryLockGuard lock;
+    if (index >= g_conflict_stored) return false;
+    *out = g_conflicts[index];
+    return true;
 }
 
 uint32_t GetNearPoolProtectionForTest() {

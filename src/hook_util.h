@@ -24,6 +24,15 @@ struct HookRecord {
     bool pinned_permanent;
 };
 
+struct HookConflict {
+    const char* rejected_name;
+    const char* existing_name;
+    uintptr_t   rejected_addr;
+    size_t      rejected_len;
+    uintptr_t   existing_addr;
+    size_t      existing_len;
+};
+
 struct HookStats {
     size_t vtable_hooks;
     size_t inline_near5_hooks;
@@ -33,6 +42,7 @@ struct HookStats {
     size_t total_text_bytes_patched;
     size_t near_pool_chunks;
     bool   pool_is_wx_sealed;
+    size_t duplicate_rejected;
 };
 
 bool InitNearPool(uintptr_t anchor_addr);
@@ -205,6 +215,8 @@ private:
 };
 
 HookStats GetHookStats();
+size_t GetHookConflictCount();
+bool GetHookConflict(size_t index, HookConflict* out);
 
 uint32_t GetNearPoolProtectionForTest();
 
@@ -249,15 +261,11 @@ inline bool InstallNear5Detour(const char* name,
     if (!target || near_len < 5u || near_len > 24u) return false;
     unsigned char orig_bytes[24]{};
     if (!SafeReadBytes(target, orig_bytes, near_len)) return false;
-    void* tramp = nullptr;
-    if (!InstallHookNear5(name, target, orig_bytes, near_len, near_len,
-                          reinterpret_cast<void*>(detour), &tramp)) {
-        return false;
-    }
-    if (out_orig) {
-        *out_orig = reinterpret_cast<OrigFn>(tramp);
-    }
-    return true;
+    static_assert(sizeof(OrigFn) == sizeof(void*), "OrigFn must be pointer-sized");
+    void* tramp_local = nullptr;
+    void** out_slot = out_orig ? reinterpret_cast<void**>(out_orig) : &tramp_local;
+    return InstallHookNear5(name, target, orig_bytes, near_len, near_len,
+                            reinterpret_cast<void*>(detour), out_slot);
 }
 
 template <typename DetourFn, typename OrigFn = DetourFn>
@@ -277,6 +285,7 @@ inline bool InstallNear5LeafDetour(const char* name,
 namespace eng::patch {
 using perf_hook::HookKind;
 using perf_hook::HookRecord;
+using perf_hook::HookConflict;
 using perf_hook::HookStats;
 using perf_hook::PatchTransaction;
 using perf_hook::ShadowVTableHook;
@@ -307,6 +316,8 @@ using perf_hook::UninstallPatchByTarget;
 using perf_hook::UninstallAllHooks;
 using perf_hook::WaitForHooksQuiescent;
 using perf_hook::GetHookStats;
+using perf_hook::GetHookConflictCount;
+using perf_hook::GetHookConflict;
 using perf_hook::GetNearPoolProtectionForTest;
 using perf_hook::ProbeNearPoolWxForAnchor;
 using perf_hook::EmitRel32Jmp;

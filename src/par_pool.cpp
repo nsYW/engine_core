@@ -121,15 +121,30 @@ struct ScopedParallelBarrierGuard {
             cancel_flag.store(1, std::memory_order_relaxed);
         }
         const uint64_t chunk_tsc = (tsc_per_us >= 500ULL) ? (10ULL * tsc_per_us) : 35000ULL;
+        uint32_t spin_iters = 0u;
         while (done_cnt.load(std::memory_order_acquire) < expected_workers) {
-            if (use_waitpkg) {
-                _umonitor(reinterpret_cast<void*>(&done_cnt));
-                if (done_cnt.load(std::memory_order_acquire) >= expected_workers) {
-                    break;
+            if (spin_iters < 64u) {
+                ++spin_iters;
+                if (use_waitpkg) {
+                    _umonitor(reinterpret_cast<void*>(&done_cnt));
+                    if (done_cnt.load(std::memory_order_acquire) >= expected_workers) {
+                        break;
+                    }
+                    (void)_umwait(1u /* C0.1 low-latency */, __rdtsc() + chunk_tsc);
+                } else {
+                    _mm_pause();
+                    _mm_pause();
+                    _mm_pause();
+                    _mm_pause();
                 }
-                (void)_umwait(1u /* C0.1 low-latency */, __rdtsc() + chunk_tsc);
+            } else if (spin_iters < 128u) {
+                ++spin_iters;
+                SwitchToThread();
+            } else if (spin_iters < 192u) {
+                ++spin_iters;
+                Sleep(0);
             } else {
-                _mm_pause();
+                Sleep(1);
             }
         }
     }
