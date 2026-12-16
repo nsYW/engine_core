@@ -501,8 +501,8 @@ bool AsyncCommitSpool::submit(SaveCommitRequest req) {
             return false;
         }
         {
-            ScopedSrwShared lk(srw);
-            if (!accepting_) {
+            ScopedSrwExclusive lk(srw);
+            if (!accepting_ || terminating_.load(std::memory_order_acquire)) {
                 lk.unlock();
                 if (req.on_complete) {
                     try {
@@ -512,10 +512,29 @@ bool AsyncCommitSpool::submit(SaveCommitRequest req) {
                 }
                 return false;
             }
+            ++active_sync_commits_;
         }
 
-        // Drain any older queued async commits before committing directly to disk
-        // so an older background write can never overwrite a newer SyncDirect write.
+        auto* cv_idle = reinterpret_cast<CONDITION_VARIABLE*>(&cv_idle_storage_);
+        struct SyncCommitGuard {
+            SRWLOCK*            srw;
+            CONDITION_VARIABLE* cv_idle;
+            uint32_t*           active_sync;
+            std::atomic<bool>*  terminating;
+            bool                released = false;
+            ~SyncCommitGuard() noexcept {
+                if (!released && !terminating->load(std::memory_order_acquire)) {
+                    ScopedSrwExclusive lk(srw);
+                    if (*active_sync > 0u) {
+                        --(*active_sync);
+                    }
+                    if (*active_sync == 0u) {
+                        WakeAllConditionVariable(cv_idle);
+                    }
+                }
+            }
+        } sync_guard{srw, cv_idle, &active_sync_commits_, &terminating_};
+
         if (!req.target_path.empty() && !on_worker) {
             barrier_flush();
         }
@@ -540,6 +559,15 @@ bool AsyncCommitSpool::submit(SaveCommitRequest req) {
             stats_.last_disk_commit_us = outcome.disk_commit_us;
             stats_.last_raw_bytes      = outcome.raw_bytes;
             stats_.last_written_bytes  = outcome.written_bytes;
+            if (active_sync_commits_ > 0u) {
+                --active_sync_commits_;
+            }
+            sync_guard.released = true;
+            if (active_sync_commits_ == 0u) {
+                WakeAllConditionVariable(cv_idle);
+            }
+        } else {
+            sync_guard.released = true;
         }
         return outcome.ok;
     }
@@ -617,7 +645,8 @@ bool AsyncCommitSpool::barrier_flush_timeout(uint32_t timeout_ms) noexcept {
         return true;
     }
     if (timeout_ms == INFINITE) {
-        while (pending_jobs_ > 0u && !terminating_.load(std::memory_order_acquire)) {
+        while ((pending_jobs_ > 0u || active_sync_commits_ > 0u) &&
+               !terminating_.load(std::memory_order_acquire)) {
             SleepConditionVariableSRW(cv_idle, srw, INFINITE, 0u);
         }
         return (pending_jobs_ == 0u);
@@ -768,30 +797,58 @@ bool InstallProcessExitFlushBarrier(uintptr_t host_module_base) noexcept {
         }
     } guard;
 
-    const uintptr_t slot = perf_hook::ResolveIatSlotSafe(base, "kernel32.dll", "ExitProcess");
-    if (!slot) return false;
+    auto try_patch_iat = [](uintptr_t mod_base, const char* dll_name, const char* hook_name) noexcept -> bool {
+        if (!mod_base) return false;
+        const uintptr_t slot = perf_hook::ResolveIatSlotSafe(mod_base, dll_name, "ExitProcess");
+        if (!slot) return false;
 
-    void* pre = nullptr;
-    if (!perf_hook::SafeReadBytes(slot, &pre, sizeof(pre)) || !pre) {
-        return false;
-    }
+        void* pre = nullptr;
+        if (!perf_hook::SafeReadBytes(slot, &pre, sizeof(pre)) || !pre) {
+            return false;
+        }
+        if (pre == reinterpret_cast<void*>(&DetourExitProcessFlushBarrier)) {
+            return true;
+        }
 
-    if (pre == reinterpret_cast<void*>(&DetourExitProcessFlushBarrier)) {
-        guard.committed = true;
-        g_exit_barrier_state.store(2, std::memory_order_release);
+        if (!g_orig_exit_process.load(std::memory_order_acquire)) {
+            g_orig_exit_process.store(reinterpret_cast<FnExitProcess>(pre), std::memory_order_release);
+        }
+        void* iat_orig = pre;
+        if (!perf_hook::InstallIatHook(hook_name,
+                                       mod_base, dll_name, "ExitProcess",
+                                       reinterpret_cast<void*>(&DetourExitProcessFlushBarrier),
+                                       &iat_orig, true)) {
+            return false;
+        }
+        if (iat_orig && iat_orig != reinterpret_cast<void*>(&DetourExitProcessFlushBarrier)) {
+            FnExitProcess expected = nullptr;
+            g_orig_exit_process.compare_exchange_strong(
+                expected, reinterpret_cast<FnExitProcess>(iat_orig), std::memory_order_acq_rel);
+        }
         return true;
-    }
+    };
 
-    g_orig_exit_process.store(reinterpret_cast<FnExitProcess>(pre), std::memory_order_release);
-    void* iat_orig = pre;
-    if (!perf_hook::InstallIatHook("IAT!ExitProcess(AsyncCommitSpoolBarrier)",
-                                   base, "kernel32.dll", "ExitProcess",
-                                   reinterpret_cast<void*>(&DetourExitProcessFlushBarrier),
-                                   &iat_orig, true)) {
-        return false;
+    bool any_patched = false;
+    if (try_patch_iat(base, "kernel32.dll", "IAT!ExitProcess(AsyncCommitSpoolBarrier)")) {
+        any_patched = true;
     }
-    if (iat_orig && iat_orig != reinterpret_cast<void*>(&DetourExitProcessFlushBarrier)) {
-        g_orig_exit_process.store(reinterpret_cast<FnExitProcess>(iat_orig), std::memory_order_release);
+    if (try_patch_iat(base, "api-ms-win-core-processthreads-l1-1-0.dll",
+                      "IAT!ApiSetExitProcess(AsyncCommitSpoolBarrier)")) {
+        any_patched = true;
+    }
+    if (HMODULE hUcrt = GetModuleHandleW(L"ucrtbase.dll")) {
+        const uintptr_t ucrt_base = reinterpret_cast<uintptr_t>(hUcrt);
+        if (try_patch_iat(ucrt_base, "api-ms-win-core-processthreads-l1-1-0.dll",
+                          "IAT!ucrtbase!ApiSetExitProcess(AsyncCommitSpoolBarrier)")) {
+            any_patched = true;
+        }
+        if (try_patch_iat(ucrt_base, "kernel32.dll",
+                          "IAT!ucrtbase!ExitProcess(AsyncCommitSpoolBarrier)")) {
+            any_patched = true;
+        }
+    }
+    if (!any_patched) {
+        return false;
     }
 
     guard.committed = true;
@@ -820,7 +877,8 @@ void AsyncCommitSpool::shutdown(bool process_terminating) {
         accepting_ = false;
         WakeAllConditionVariable(cv_space);
 
-        while (pending_jobs_ > 0u && !terminating_.load(std::memory_order_acquire)) {
+        while ((pending_jobs_ > 0u || active_sync_commits_ > 0u) &&
+               !terminating_.load(std::memory_order_acquire)) {
             SleepConditionVariableSRW(cv_idle, srw, INFINITE, 0u);
         }
 

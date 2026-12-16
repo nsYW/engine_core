@@ -190,13 +190,31 @@ static_assert(sizeof(std::atomic<int32_t>) == sizeof(int32_t), "atomic<int32_t> 
 static_assert(sizeof(std::atomic<uint32_t>) == sizeof(uint32_t), "atomic<uint32_t> must be 4 bytes for WaitOnAddress");
 static_assert(sizeof(std::atomic<uint64_t>) == sizeof(uint64_t), "atomic<uint64_t> must be 8 bytes");
 
+bool IsDllShutdownInProgress() noexcept {
+    using FnRtlDllShutdownInProgress = BOOLEAN(NTAPI*)(void);
+    const HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll");
+    if (!hNtdll) return false;
+    const auto fn = reinterpret_cast<FnRtlDllShutdownInProgress>(
+        GetProcAddress(hNtdll, "RtlDllShutdownInProgress"));
+    return fn != nullptr && fn() != 0;
+}
+
 } // namespace
 
 DeterministicPool::~DeterministicPool() {
+    if (IsDllShutdownInProgress()) {
+        Shutdown(true, false);
+        if (aux_safe_to_free_) {
+            FreeAuxBuffers();
+        }
+        return;
+    }
     if (init_state_.load(std::memory_order_acquire) == 2u) {
         Shutdown(false, true);
     }
-    FreeAuxBuffers();
+    if (aux_safe_to_free_) {
+        FreeAuxBuffers();
+    }
 }
 
 void DeterministicPool::FreeAuxBuffers() noexcept {
@@ -318,17 +336,22 @@ void DeterministicPool::EcNotify(uint32_t max_wake) noexcept {
         return;
     }
 
-    // Pop exactly `to_wake` waiters from the Treiber stack and issue targeted wakes.
     uint32_t popped[kMaxWorkers]{};
     uint32_t popped_cnt = 0u;
+    uint32_t empty_spins = 0u;
     while (popped_cnt < to_wake) {
         uint64_t head = state_.waiter_stack.load(std::memory_order_acquire);
         const uint32_t head_idx = static_cast<uint32_t>(head);
         if (head_idx == kNoWaiter || head_idx >= kMaxWorkers) {
-            // Committed waiter is completing its 3-instruction Treiber push.
-            _mm_pause();
+            if (empty_spins < 64u) {
+                ++empty_spins;
+                _mm_pause();
+            } else {
+                SwitchToThread();
+            }
             continue;
         }
+        empty_spins = 0u;
         const uint32_t next_idx = waiters_[head_idx].next_idx;
         const uint64_t next_head = (((head >> 32) + 1ULL) << 32) | static_cast<uint64_t>(next_idx);
         if (state_.waiter_stack.compare_exchange_weak(head, next_head,
@@ -615,6 +638,9 @@ void DeterministicPool::EnsureStarted() {
         worker_params_[created].worker_idx = created + 1u;
         HANDLE h = CreateThread(nullptr, 0, &WorkerThreadEntry, &worker_params_[created], 0, nullptr);
         if (!h) break;
+        if (created == 0u) {
+            aux_safe_to_free_ = false;
+        }
         worker_handles_[created++] = h;
     }
     worker_count_ = created;
@@ -794,6 +820,7 @@ void DeterministicPool::Shutdown(bool process_terminating, bool join_workers) {
     }
     worker_count_ = 0u;
     if (all_joined) {
+        aux_safe_to_free_ = true;
         FreeAuxBuffers();
         init_state_.store(0u, std::memory_order_release);
     }

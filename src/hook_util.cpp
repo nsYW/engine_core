@@ -1,6 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#include <tlhelp32.h>
+#include <winternl.h>
 #include <intrin.h>
 #include "hook_util.h"
 #include "compat_shield.h"
@@ -53,6 +53,7 @@ constexpr unsigned char kLeafWrapperUnwindInfo[20] = {
 };
 
 using FnVirtualAlloc2 = PVOID(WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);
+using FnNtQuerySystemInfo = NTSTATUS(NTAPI*)(SYSTEM_INFORMATION_CLASS, PVOID, ULONG, PULONG);
 using FnRtlAddGrowableFunctionTable = DWORD(NTAPI*)(
     PVOID* DynamicTable,
     PRUNTIME_FUNCTION FunctionTable,
@@ -63,10 +64,9 @@ using FnRtlAddGrowableFunctionTable = DWORD(NTAPI*)(
 using FnRtlGrowFunctionTable = VOID(NTAPI*)(PVOID DynamicTable, DWORD NewEntryCount);
 using FnRtlDeleteGrowableFunctionTable = VOID(NTAPI*)(PVOID DynamicTable);
 
-// Pre-resolved outside SuspendedThreads so allocating a new chunk or registering unwind tables
-// NEVER touches the OS Loader Lock or PEB module list while threads are suspended.
 std::atomic<int>                 g_os_api_state{0};
 FnVirtualAlloc2                  g_pVirtualAlloc2                  = nullptr;
+FnNtQuerySystemInfo              g_pNtQuerySystemInfo              = nullptr;
 FnRtlAddGrowableFunctionTable    g_pRtlAddGrowableFunctionTable    = nullptr;
 FnRtlGrowFunctionTable           g_pRtlGrowFunctionTable           = nullptr;
 FnRtlDeleteGrowableFunctionTable g_pRtlDeleteGrowableFunctionTable = nullptr;
@@ -81,6 +81,8 @@ void EnsureOsApisResolved() noexcept {
         }
         HMODULE nt = GetModuleHandleW(L"ntdll.dll");
         if (nt) {
+            g_pNtQuerySystemInfo = reinterpret_cast<FnNtQuerySystemInfo>(
+                GetProcAddress(nt, "NtQuerySystemInformation"));
             g_pRtlAddGrowableFunctionTable = reinterpret_cast<FnRtlAddGrowableFunctionTable>(
                 GetProcAddress(nt, "RtlAddGrowableFunctionTable"));
             g_pRtlGrowFunctionTable = reinterpret_cast<FnRtlGrowFunctionTable>(
@@ -88,7 +90,6 @@ void EnsureOsApisResolved() noexcept {
             g_pRtlDeleteGrowableFunctionTable = reinterpret_cast<FnRtlDeleteGrowableFunctionTable>(
                 GetProcAddress(nt, "RtlDeleteGrowableFunctionTable"));
         }
-        // Pre-resolve virtual_arena's kernelbase!MapViewOfFile3 outside SuspendedThreads.
         eng::mem::WxDualMap warm_dummy{};
         (void)eng::mem::AllocNearWxDualMap(0u, 0u, warm_dummy, true);
         g_os_api_state.store(2, std::memory_order_release);
@@ -247,6 +248,7 @@ struct SuspendedThreads {
     DWORD*  heap_tids    = nullptr;
     size_t  capacity     = kInlineCap;
     size_t  count        = 0;
+    VirtualAllocScratch qsi_buf;
 
     SuspendedThreads() = default;
     SuspendedThreads(const SuspendedThreads&) = delete;
@@ -288,36 +290,88 @@ struct SuspendedThreads {
     }
 
     bool SuspendOthers(uintptr_t patch_start, size_t patch_len) {
-        const DWORD self_tid = GetCurrentThreadId();
-        const DWORD self_pid = GetCurrentProcessId();
+        EnsureOsApisResolved();
+        const FnNtQuerySystemInfo fn_qsi = g_pNtQuerySystemInfo;
+        if (!fn_qsi) return false;
 
-        // 2-pass stabilization loop (max 3 passes): re-snapshot until zero newly spawned
-        // un-suspended threads are found so threads created mid-pass are never missed.
+        const DWORD self_tid = GetCurrentThreadId();
+        const uintptr_t self_pid = static_cast<uintptr_t>(GetCurrentProcessId());
+        constexpr NTSTATUS kStatusInfoLengthMismatch = static_cast<NTSTATUS>(0xC0000004L);
+        constexpr ULONG kInitBufSz = 256u * 1024u;
+        constexpr ULONG kMaxBufSz  = 8u * 1024u * 1024u;
+
+        if (!qsi_buf.ptr && !qsi_buf.Alloc(kInitBufSz)) {
+            return false;
+        }
+
         constexpr int kMaxStabilizePasses = 3;
         for (int pass = 0; pass < kMaxStabilizePasses; ++pass) {
-            HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-            if (snap == INVALID_HANDLE_VALUE) {
+            bool queried = false;
+            for (int attempt = 0; attempt < 5; ++attempt) {
+                ULONG ret_len = 0u;
+                const NTSTATUS st = fn_qsi(
+                    SystemProcessInformation,
+                    qsi_buf.ptr,
+                    static_cast<ULONG>(qsi_buf.size),
+                    &ret_len);
+                if (st >= 0) {
+                    queried = true;
+                    break;
+                }
+                if (st != kStatusInfoLengthMismatch) {
+                    break;
+                }
+                const ULONG cur_sz = static_cast<ULONG>(qsi_buf.size);
+                const ULONG next_sz = (ret_len > cur_sz) ? (ret_len + 65536u) : (cur_sz * 2u);
+                if (next_sz <= cur_sz || next_sz > kMaxBufSz || !qsi_buf.Alloc(next_sz)) {
+                    break;
+                }
+            }
+            if (!queried) {
                 ResumeAll();
                 return false;
             }
 
+            bool found_proc = false;
             bool ok = true;
             size_t newly_suspended = 0u;
-            THREADENTRY32 te{};
-            te.dwSize = sizeof(te);
-            if (Thread32First(snap, &te)) {
-                do {
-                    if (te.th32OwnerProcessID == self_pid && te.th32ThreadID != self_tid) {
-                        if (ContainsTid(te.th32ThreadID)) continue;
+            const uint8_t* base = qsi_buf.ptr;
+            const size_t buf_sz = qsi_buf.size;
+            size_t off = 0u;
+
+            while (off + sizeof(SYSTEM_PROCESS_INFORMATION) <= buf_sz) {
+                const auto* spi = reinterpret_cast<const SYSTEM_PROCESS_INFORMATION*>(base + off);
+                if (reinterpret_cast<uintptr_t>(spi->UniqueProcessId) == self_pid) {
+                    found_proc = true;
+                    const size_t entry_end =
+                        (spi->NextEntryOffset != 0u && spi->NextEntryOffset <= buf_sz - off)
+                            ? (off + spi->NextEntryOffset)
+                            : buf_sz;
+                    const size_t threads_off = off + sizeof(SYSTEM_PROCESS_INFORMATION);
+                    const size_t max_threads =
+                        (entry_end > threads_off)
+                            ? ((entry_end - threads_off) / sizeof(SYSTEM_THREAD_INFORMATION))
+                            : 0u;
+                    const size_t num_threads =
+                        (static_cast<size_t>(spi->NumberOfThreads) < max_threads)
+                            ? static_cast<size_t>(spi->NumberOfThreads)
+                            : max_threads;
+                    const auto* threads =
+                        reinterpret_cast<const SYSTEM_THREAD_INFORMATION*>(base + threads_off);
+
+                    for (size_t t = 0u; t < num_threads; ++t) {
+                        const DWORD tid = static_cast<DWORD>(
+                            reinterpret_cast<uintptr_t>(threads[t].ClientId.UniqueThread));
+                        if (tid == 0u || tid == self_tid) continue;
+                        if (ContainsTid(tid)) continue;
                         if (!GrowIfNeeded()) {
                             ok = false;
                             break;
                         }
                         HANDLE h = OpenThread(
                             THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION,
-                            FALSE, te.th32ThreadID);
+                            FALSE, tid);
                         if (!h) {
-                            // Thread may have exited between snapshot and OpenThread.
                             if (GetLastError() == ERROR_INVALID_PARAMETER) {
                                 continue;
                             }
@@ -326,7 +380,7 @@ struct SuspendedThreads {
                         }
                         if (SuspendThread(h) != static_cast<DWORD>(-1)) {
                             handles[count] = h;
-                            tids[count]    = te.th32ThreadID;
+                            tids[count]    = tid;
                             ++count;
                             ++newly_suspended;
                         } else {
@@ -339,10 +393,15 @@ struct SuspendedThreads {
                             }
                         }
                     }
-                } while (Thread32Next(snap, &te));
+                    break;
+                }
+                if (spi->NextEntryOffset == 0u || spi->NextEntryOffset > buf_sz - off) {
+                    break;
+                }
+                off += spi->NextEntryOffset;
             }
-            CloseHandle(snap);
-            if (!ok) {
+
+            if (!found_proc || !ok) {
                 ResumeAll();
                 return false;
             }
@@ -426,6 +485,7 @@ struct SuspendedThreads {
             tids      = inline_tids;
         }
         capacity = kInlineCap;
+        qsi_buf.Reset();
     }
 
     ~SuspendedThreads() {

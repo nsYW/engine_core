@@ -366,8 +366,10 @@ bool AllocNearWxDualMap(uintptr_t anchor_addr,
         CloseHandle(hMap);
     }
 
-    // Fallback when MapViewOfFile3/section dual-mapping is unavailable (e.g. Win7 or restricted sandbox):
-    // allocate near PAGE_READWRITE region (never RWX!); caller seals to PAGE_EXECUTE_READ before execution.
+    if (strict_wx) {
+        return false;
+    }
+
     uint8_t* rw_only = AllocNearRwFallback(anchor_addr, min_addr, max_addr, gran, sz);
     if (!rw_only) return false;
     out.section         = nullptr;

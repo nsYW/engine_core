@@ -38,8 +38,10 @@ std::atomic_flag  g_dump_triggered = ATOMIC_FLAG_INIT;
 HANDLE                       g_crash_event   = nullptr; // Auto-reset: wakes standby thread
 HANDLE                       g_stop_event    = nullptr; // Manual-reset: stops standby thread cleanly
 HANDLE                       g_done_event    = nullptr; // Manual-reset: signals dump completion to crashing thread
-HANDLE                       g_worker_thread = nullptr;
-LPTOP_LEVEL_EXCEPTION_FILTER g_prev_filter   = nullptr;
+HANDLE                            g_worker_thread = nullptr;
+LPTOP_LEVEL_EXCEPTION_FILTER      g_prev_filter   = nullptr;
+HMODULE                           g_dbghelp_mod   = nullptr;
+std::atomic<FnMiniDumpWriteDump>  g_pMiniDumpWriteDump{nullptr};
 
 wchar_t  g_dump_dir[kDirCap]{};
 wchar_t  g_file_prefix[kPrefixCap]{};
@@ -200,12 +202,8 @@ void WriteCrashDumpOnHelperThread() noexcept {
         return;
     }
 
-    HMODULE hDbgHelp = LoadLibraryW(L"dbghelp.dll");
-    if (!hDbgHelp) {
-        return;
-    }
-    auto pMiniDumpWriteDump = reinterpret_cast<FnMiniDumpWriteDump>(
-        GetProcAddress(hDbgHelp, "MiniDumpWriteDump"));
+    const FnMiniDumpWriteDump pMiniDumpWriteDump =
+        g_pMiniDumpWriteDump.load(std::memory_order_acquire);
     if (!pMiniDumpWriteDump) {
         return;
     }
@@ -316,6 +314,18 @@ bool InstallCrashDumpHandler(const CrashDumpConfig& cfg) noexcept {
 
     EnsureDirectoryTreeW(g_dump_dir);
 
+    if (!g_pMiniDumpWriteDump.load(std::memory_order_acquire)) {
+        HMODULE hDbgHelp = g_dbghelp_mod ? g_dbghelp_mod : LoadLibraryW(L"dbghelp.dll");
+        if (hDbgHelp) {
+            g_dbghelp_mod = hDbgHelp;
+            auto fn = reinterpret_cast<FnMiniDumpWriteDump>(
+                GetProcAddress(hDbgHelp, "MiniDumpWriteDump"));
+            if (fn) {
+                g_pMiniDumpWriteDump.store(fn, std::memory_order_release);
+            }
+        }
+    }
+
     g_crash_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     g_stop_event  = CreateEventW(nullptr, TRUE,  FALSE, nullptr);
     g_done_event  = CreateEventW(nullptr, TRUE,  FALSE, nullptr);
@@ -359,14 +369,22 @@ void UninstallCrashDumpHandler(bool process_terminating) noexcept {
         if (g_stop_event) {
             SetEvent(g_stop_event);
         }
+        bool worker_exited = true;
         if (g_worker_thread) {
-            WaitForSingleObject(g_worker_thread, 2000u);
+            worker_exited = (WaitForSingleObject(g_worker_thread, 2000u) == WAIT_OBJECT_0);
             CloseHandle(g_worker_thread);
             g_worker_thread = nullptr;
         }
         if (g_crash_event) { CloseHandle(g_crash_event); g_crash_event = nullptr; }
         if (g_stop_event)  { CloseHandle(g_stop_event);  g_stop_event  = nullptr; }
         if (g_done_event)  { CloseHandle(g_done_event);  g_done_event  = nullptr; }
+        if (worker_exited) {
+            g_pMiniDumpWriteDump.store(nullptr, std::memory_order_release);
+            if (g_dbghelp_mod) {
+                FreeLibrary(g_dbghelp_mod);
+                g_dbghelp_mod = nullptr;
+            }
+        }
         g_dump_triggered.clear(std::memory_order_release);
     }
 

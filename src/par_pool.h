@@ -130,6 +130,7 @@ private:
     uint64_t              tsc_per_us_     = 3500ULL;
     bool                  use_wait_on_addr_ = false;
     bool                  use_waitpkg_      = false;
+    bool                  aux_safe_to_free_ = true;
     void*                 srw_storage_ = nullptr;
     void*                 cv_storage_  = nullptr;
 };

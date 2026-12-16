@@ -1,3 +1,8 @@
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 #include "zip_core.h"
 #include "cpu_features.h"
 #include "par_pool.h"
@@ -15,6 +20,35 @@ namespace eng::zip {
 namespace {
 
 std::atomic<eng::par::DeterministicPool*> g_zip_pool{nullptr};
+std::atomic<int>                          g_decomp_fls_state{0};
+DWORD                                     g_decomp_fls = FLS_OUT_OF_INDEXES;
+
+VOID WINAPI FlsFreeDecompressor(PVOID p) {
+    if (p) {
+        libdeflate_free_decompressor(static_cast<libdeflate_decompressor*>(p));
+    }
+}
+
+DWORD EnsureDecompFlsSlot() noexcept {
+    const int st = g_decomp_fls_state.load(std::memory_order_acquire);
+    if (st == 2) return g_decomp_fls;
+    int exp = 0;
+    if (g_decomp_fls_state.compare_exchange_strong(exp, 1, std::memory_order_acq_rel)) {
+        const DWORD slot = FlsAlloc(&FlsFreeDecompressor);
+        if (slot != FLS_OUT_OF_INDEXES) {
+            HMODULE hPin = nullptr;
+            GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                               reinterpret_cast<LPCSTR>(&FlsFreeDecompressor), &hPin);
+        }
+        g_decomp_fls = slot;
+        g_decomp_fls_state.store(2, std::memory_order_release);
+    } else {
+        while (g_decomp_fls_state.load(std::memory_order_acquire) != 2) {
+            YieldProcessor();
+        }
+    }
+    return g_decomp_fls;
+}
 
 eng::par::DeterministicPool& GetZipWorkerPool(int max_threads) {
     eng::par::DeterministicPool* p = g_zip_pool.load(std::memory_order_acquire);
@@ -280,20 +314,33 @@ bool FastInflateRaw(
 
     if (!comp || comp_len == 0 || !dst || dst_len == 0) return false;
 
-    struct DecompDeleter {
-        void operator()(libdeflate_decompressor* p) const {
-            if (p) libdeflate_free_decompressor(p);
+    struct LocalDecompGuard {
+        libdeflate_decompressor* ptr = nullptr;
+        ~LocalDecompGuard() noexcept {
+            if (ptr) libdeflate_free_decompressor(ptr);
         }
-    };
-    thread_local std::unique_ptr<libdeflate_decompressor, DecompDeleter> tls_decomp;
-    if (!tls_decomp) {
-        tls_decomp.reset(libdeflate_alloc_decompressor());
+    } local_guard;
+
+    libdeflate_decompressor* decomp = nullptr;
+    const DWORD fls_slot = EnsureDecompFlsSlot();
+    if (fls_slot != FLS_OUT_OF_INDEXES) {
+        decomp = static_cast<libdeflate_decompressor*>(FlsGetValue(fls_slot));
+        if (!decomp) {
+            decomp = libdeflate_alloc_decompressor();
+            if (!decomp) return false;
+            if (!FlsSetValue(fls_slot, decomp)) {
+                local_guard.ptr = decomp;
+            }
+        }
+    } else {
+        decomp = libdeflate_alloc_decompressor();
+        if (!decomp) return false;
+        local_guard.ptr = decomp;
     }
-    if (!tls_decomp) return false;
 
     size_t actual_out = 0;
     enum libdeflate_result res = libdeflate_deflate_decompress(
-        tls_decomp.get(), comp, comp_len, dst, dst_len, &actual_out);
+        decomp, comp, comp_len, dst, dst_len, &actual_out);
     if (res != LIBDEFLATE_SUCCESS || actual_out != dst_len) {
         return false;
     }

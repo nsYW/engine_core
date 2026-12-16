@@ -56,7 +56,43 @@ struct alignas(128) GlobalLogState {
 GlobalLogState g_log{};
 std::atomic<ProducerRing*> g_rings[kMaxProducers]{};
 
-thread_local uint32_t t_ring_idx = 0xFFFFFFFFu;
+std::atomic<int> g_ring_idx_tls_state{0};
+DWORD            g_ring_idx_tls = TLS_OUT_OF_INDEXES;
+
+DWORD EnsureRingIdxTlsSlot() noexcept {
+    const int st = g_ring_idx_tls_state.load(std::memory_order_acquire);
+    if (st == 2) return g_ring_idx_tls;
+    int exp = 0;
+    if (g_ring_idx_tls_state.compare_exchange_strong(exp, 1, std::memory_order_acq_rel)) {
+        g_ring_idx_tls = TlsAlloc();
+        g_ring_idx_tls_state.store(2, std::memory_order_release);
+    } else {
+        while (g_ring_idx_tls_state.load(std::memory_order_acquire) != 2) {
+            YieldProcessor();
+        }
+    }
+    return g_ring_idx_tls;
+}
+
+uint32_t GetThreadRingIdx() noexcept {
+    if (g_ring_idx_tls_state.load(std::memory_order_acquire) != 2 ||
+        g_ring_idx_tls == TLS_OUT_OF_INDEXES) {
+        return 0xFFFFFFFFu;
+    }
+    const DWORD prev_err = GetLastError();
+    const uintptr_t raw = reinterpret_cast<uintptr_t>(TlsGetValue(g_ring_idx_tls));
+    SetLastError(prev_err);
+    return (raw == 0u) ? 0xFFFFFFFFu : static_cast<uint32_t>(raw - 1u);
+}
+
+void SetThreadRingIdx(uint32_t idx) noexcept {
+    const DWORD slot = EnsureRingIdxTlsSlot();
+    if (slot == TLS_OUT_OF_INDEXES) return;
+    const DWORD prev_err = GetLastError();
+    const uintptr_t encoded = (idx == 0xFFFFFFFFu) ? 0u : (static_cast<uintptr_t>(idx) + 1u);
+    TlsSetValue(slot, reinterpret_cast<LPVOID>(encoded));
+    SetLastError(prev_err);
+}
 
 bool Utf8OrAcpToWide(const char* src, wchar_t* out, size_t out_cap) noexcept {
     if (!src || !src[0] || !out || out_cap < 2u) return false;
@@ -254,13 +290,13 @@ bool IsThreadDead(uint32_t tid) {
 }
 
 ProducerRing* AcquireThreadRing() {
-    uint32_t idx = t_ring_idx;
+    uint32_t idx = GetThreadRingIdx();
     if (idx < kMaxProducers) {
         ProducerRing* cached = g_rings[idx].load(std::memory_order_acquire);
         if (cached && cached->owner_tid.load(std::memory_order_relaxed) == GetCurrentThreadId()) {
             return cached;
         }
-        t_ring_idx = 0xFFFFFFFFu;
+        SetThreadRingIdx(0xFFFFFFFFu);
     }
 
     const DWORD tid = GetCurrentThreadId();
@@ -275,7 +311,7 @@ ProducerRing* AcquireThreadRing() {
             auto* ring = new (mem) ProducerRing{};
             ring->owner_tid.store(tid, std::memory_order_relaxed);
             g_rings[slot].store(ring, std::memory_order_release);
-            t_ring_idx = slot;
+            SetThreadRingIdx(slot);
             return ring;
         }
         g_log.num_producers.store(kMaxProducers, std::memory_order_release);
@@ -289,7 +325,7 @@ ProducerRing* AcquireThreadRing() {
             if (r->read_pos.load(std::memory_order_acquire) == r->write_pos.load(std::memory_order_acquire) &&
                 (otid == tid || IsThreadDead(otid))) {
                 r->owner_tid.store(tid, std::memory_order_release);
-                t_ring_idx = p;
+                SetThreadRingIdx(p);
                 ReleaseSRWLockExclusive(&g_log.recycle_lock);
                 return r;
             }

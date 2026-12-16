@@ -28,7 +28,7 @@ alignas(128) std::atomic<uint64_t> g_passthrough_allocs{0};
 alignas(128) std::atomic<uint64_t> g_cross_dll_frees{0};
 uint64_t g_shielded_hooks = 0;
 
-thread_local uint32_t t_passthrough_batch = 0;
+std::atomic<DWORD> g_passthrough_tls{TLS_OUT_OF_INDEXES};
 
 using FnHeapAlloc   = LPVOID(WINAPI*)(HANDLE, DWORD, SIZE_T);
 using FnHeapFree    = BOOL(WINAPI*)(HANDLE, DWORD, LPVOID);
@@ -120,9 +120,18 @@ LPVOID WINAPI DetourHeapAlloc(HANDLE hHeap, DWORD dwFlags, SIZE_T dwBytes) {
         void* p = (dwFlags & HEAP_ZERO_MEMORY) ? mi_zalloc(req) : mi_malloc(req);
         if (p) return p;
     }
-    if ((++t_passthrough_batch & kStatFlushMask) == 0u) {
-        g_passthrough_allocs.fetch_add(64, std::memory_order_relaxed);
-        t_passthrough_batch = 0;
+    const DWORD tls_slot = g_passthrough_tls.load(std::memory_order_relaxed);
+    if (tls_slot != TLS_OUT_OF_INDEXES) {
+        const DWORD prev_err = GetLastError();
+        uintptr_t batch = reinterpret_cast<uintptr_t>(TlsGetValue(tls_slot)) + 1u;
+        if ((batch & kStatFlushMask) == 0u) {
+            g_passthrough_allocs.fetch_add(64, std::memory_order_relaxed);
+            batch = 0u;
+        }
+        TlsSetValue(tls_slot, reinterpret_cast<LPVOID>(batch));
+        SetLastError(prev_err);
+    } else {
+        g_passthrough_allocs.fetch_add(1, std::memory_order_relaxed);
     }
     return g_orig_heap_alloc(hHeap, dwFlags, dwBytes);
 }
@@ -259,6 +268,12 @@ bool InitSlabAllocator(const SlabBinding& binding, const char* log_path) {
 
     GetHostCrtHeap();
     ConfigureMimalloc();
+    if (g_passthrough_tls.load(std::memory_order_relaxed) == TLS_OUT_OF_INDEXES) {
+        const DWORD slot = TlsAlloc();
+        if (slot != TLS_OUT_OF_INDEXES) {
+            g_passthrough_tls.store(slot, std::memory_order_release);
+        }
+    }
 
     // Pin DLL in memory permanently before activating ntdll shields so FreeLibrary can never unmap them.
     HMODULE hPin = nullptr;

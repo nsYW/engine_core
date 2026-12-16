@@ -85,7 +85,8 @@ private:
 
     std::deque<SaveCommitRequest> queue_;
     SaveCommitTelemetry           stats_{};
-    uint32_t                      pending_jobs_    = 0u;
+    uint32_t                      pending_jobs_        = 0u;
+    uint32_t                      active_sync_commits_ = 0u;
     bool                          worker_started_  = false;
     bool                          worker_exited_   = true;
     bool                          accepting_       = true;

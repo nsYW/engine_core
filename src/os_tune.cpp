@@ -1298,19 +1298,21 @@ const CpuTopologyInfo& GetTopologyInfo() {
 
 namespace {
 using FnGetDoubleClickTime = UINT(WINAPI*)();
-FnGetDoubleClickTime  g_orig_get_dblclick  = nullptr;
-std::atomic<uint64_t> g_dblclick_next_tick{0ULL};
-std::atomic<uint32_t> g_dblclick_cached_ms{500u};
-uint64_t              g_dblclick_ttl_ms    = 5000ULL;
+std::atomic<FnGetDoubleClickTime> g_orig_get_dblclick{nullptr};
+std::atomic<uint64_t>             g_dblclick_next_tick{0ULL};
+std::atomic<uint32_t>             g_dblclick_cached_ms{500u};
+std::atomic<uint64_t>             g_dblclick_ttl_ms{5000ULL};
 
 UINT WINAPI DetourGetDoubleClickTimeCached() noexcept {
     const uint64_t now = GetTickCount64();
     if (now < g_dblclick_next_tick.load(std::memory_order_relaxed)) {
         return static_cast<UINT>(g_dblclick_cached_ms.load(std::memory_order_relaxed));
     }
-    const UINT v = g_orig_get_dblclick ? g_orig_get_dblclick() : 500u;
+    const FnGetDoubleClickTime orig = g_orig_get_dblclick.load(std::memory_order_acquire);
+    const UINT v = orig ? orig() : 500u;
     g_dblclick_cached_ms.store(static_cast<uint32_t>(v), std::memory_order_relaxed);
-    g_dblclick_next_tick.store(now + g_dblclick_ttl_ms, std::memory_order_release);
+    g_dblclick_next_tick.store(now + g_dblclick_ttl_ms.load(std::memory_order_relaxed),
+                               std::memory_order_release);
     return v;
 }
 } // namespace
@@ -1319,25 +1321,38 @@ bool InstallGetDoubleClickTimeIatCache(uintptr_t host_base,
                                        uint32_t iat_rva,
                                        uint64_t ttl_ms) noexcept {
     if (!host_base || !iat_rva) return false;
-    auto** slot = reinterpret_cast<void**>(host_base + iat_rva);
-    DWORD old_prot = 0;
-    if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old_prot)) {
+    const uintptr_t slot_addr = host_base + static_cast<uintptr_t>(iat_rva);
+    void* prev = nullptr;
+    if (!perf_hook::SafeReadBytes(slot_addr, &prev, sizeof(prev)) || !prev) {
         return false;
     }
-    void* prev = *slot;
-    if (!prev) {
-        DWORD dummy = 0;
-        VirtualProtect(slot, sizeof(void*), old_prot, &dummy);
-        return false;
+    if (prev == reinterpret_cast<void*>(&DetourGetDoubleClickTimeCached)) {
+        return true;
     }
-    g_dblclick_ttl_ms   = ttl_ms ? ttl_ms : 5000ULL;
-    g_orig_get_dblclick = reinterpret_cast<FnGetDoubleClickTime>(prev);
-    const UINT init_v   = g_orig_get_dblclick();
+
+    const uint64_t effective_ttl = ttl_ms ? ttl_ms : 5000ULL;
+    const auto orig_fn = reinterpret_cast<FnGetDoubleClickTime>(prev);
+    const UINT init_v  = orig_fn();
+    g_dblclick_ttl_ms.store(effective_ttl, std::memory_order_relaxed);
+    g_orig_get_dblclick.store(orig_fn, std::memory_order_release);
     g_dblclick_cached_ms.store(static_cast<uint32_t>(init_v), std::memory_order_relaxed);
-    g_dblclick_next_tick.store(GetTickCount64() + g_dblclick_ttl_ms, std::memory_order_release);
-    *slot = reinterpret_cast<void*>(&DetourGetDoubleClickTimeCached);
-    DWORD dummy = 0;
-    VirtualProtect(slot, sizeof(void*), old_prot, &dummy);
+    g_dblclick_next_tick.store(GetTickCount64() + effective_ttl, std::memory_order_release);
+
+    void* patched_prev = nullptr;
+    if (!perf_hook::InstallPtrSlotPatch("IAT!GetDoubleClickTime",
+                                        slot_addr,
+                                        reinterpret_cast<uintptr_t>(prev),
+                                        reinterpret_cast<void*>(&DetourGetDoubleClickTimeCached),
+                                        &patched_prev,
+                                        false)) {
+        void* cur = nullptr;
+        return perf_hook::SafeReadBytes(slot_addr, &cur, sizeof(cur)) &&
+               cur == reinterpret_cast<void*>(&DetourGetDoubleClickTimeCached);
+    }
+    if (patched_prev && patched_prev != reinterpret_cast<void*>(&DetourGetDoubleClickTimeCached)) {
+        g_orig_get_dblclick.store(reinterpret_cast<FnGetDoubleClickTime>(patched_prev),
+                                  std::memory_order_release);
+    }
     return true;
 }
 

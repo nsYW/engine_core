@@ -161,15 +161,16 @@ bool IsDllShutdownInProgress() noexcept {
 
 bool RamCacheLookup(const ShaderCacheKey& key, std::vector<uint8_t>& out_bytes) {
     out_bytes.clear();
-    AcquireSRWLockShared(&g_ram_cache_lock);
-    const RamCacheState& rc = GetRamCache();
+    AcquireSRWLockExclusive(&g_ram_cache_lock);
+    RamCacheState& rc = GetRamCache();
     const auto it = rc.map.find(key);
     if (it != rc.map.end()) {
+        rc.order.splice(rc.order.end(), rc.order, it->second.order_it);
         out_bytes = it->second.bytes;
-        ReleaseSRWLockShared(&g_ram_cache_lock);
+        ReleaseSRWLockExclusive(&g_ram_cache_lock);
         return !out_bytes.empty();
     }
-    ReleaseSRWLockShared(&g_ram_cache_lock);
+    ReleaseSRWLockExclusive(&g_ram_cache_lock);
     return false;
 }
 
