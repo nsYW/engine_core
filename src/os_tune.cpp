@@ -1245,6 +1245,49 @@ WorkerCapRecommendation RecommendOptimalWorkers(const CpuTopologyInfo& topo,
     return rec;
 }
 
+uint32_t ComputeHybridSimWorkerBudget(const OsTopologyInfo& topo,
+                                      uint32_t requested_workers) noexcept {
+    const uint32_t upper = (requested_workers > 0u && requested_workers < 12u)
+        ? requested_workers
+        : 12u;
+
+    uint32_t budget = 1u;
+    if (topo.is_hybrid_p_e) {
+        const uint32_t perf_phys = (topo.perf_phys_cores > 0u)
+            ? topo.perf_phys_cores
+            : ((topo.perf_cpu_set_count > 0u)
+                   ? topo.perf_cpu_set_count
+                   : ((topo.logical_cpus > 1u) ? (topo.logical_cpus / 2u) : 1u));
+        const uint32_t bg_phys = (topo.bg_phys_cores > 0u)
+            ? topo.bg_phys_cores
+            : topo.bg_cpu_set_count;
+
+        budget = (perf_phys > 1u) ? (perf_phys - 1u) : 1u;
+        if (bg_phys >= 4u) {
+            budget += std::min<uint32_t>(4u, bg_phys / 4u);
+        }
+    } else if (topo.is_asymmetric_l3) {
+        const uint32_t perf_phys = (topo.perf_phys_cores > 0u)
+            ? topo.perf_phys_cores
+            : ((topo.perf_cpu_set_count >= 2u)
+                   ? (topo.perf_cpu_set_count / 2u)
+                   : ((topo.perf_cpu_set_count > 0u) ? topo.perf_cpu_set_count : 1u));
+        budget = (perf_phys > 1u) ? (perf_phys - 1u) : 1u;
+    } else {
+        uint32_t phys_cores = topo.perf_phys_cores;
+        if (phys_cores == 0u) {
+            if (topo.logical_cpus >= 8u) {
+                phys_cores = topo.logical_cpus / 2u;
+            } else {
+                phys_cores = (topo.logical_cpus > 0u) ? topo.logical_cpus : 1u;
+            }
+        }
+        budget = (phys_cores > 1u) ? (phys_cores - 1u) : 1u;
+    }
+
+    return std::clamp<uint32_t>(budget, 1u, upper);
+}
+
 bool ShouldDisableWorkerSpinHold(const CpuTopologyInfo& topo) {
     return topo.is_hybrid_p_e || topo.is_asymmetric_l3 || topo.has_soc_lpe || topo.is_steam_deck;
 }

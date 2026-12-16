@@ -13,13 +13,30 @@ namespace eng::save::detail {
 
 namespace {
 
+std::atomic<int> g_qpc_freq_state{0}; // 0=uninit, 1=initing, 2=ready
+int64_t          g_qpc_freq = 10000000LL;
+
 int64_t GetQpcFrequency() noexcept {
-    static const int64_t kFreq = []() noexcept -> int64_t {
-        LARGE_INTEGER f{};
-        QueryPerformanceFrequency(&f);
-        return (f.QuadPart > 0) ? f.QuadPart : 10000000LL;
-    }();
-    return kFreq;
+    if (g_qpc_freq_state.load(std::memory_order_acquire) != 2) {
+        int expected = 0;
+        if (g_qpc_freq_state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+            LARGE_INTEGER f{};
+            QueryPerformanceFrequency(&f);
+            g_qpc_freq = (f.QuadPart > 0) ? f.QuadPart : 10000000LL;
+            g_qpc_freq_state.store(2, std::memory_order_release);
+        } else {
+            uint32_t spins = 0u;
+            while (g_qpc_freq_state.load(std::memory_order_acquire) != 2) {
+                if (spins < 64u) {
+                    YieldProcessor();
+                    ++spins;
+                } else {
+                    SwitchToThread();
+                }
+            }
+        }
+    }
+    return g_qpc_freq;
 }
 
 } // namespace

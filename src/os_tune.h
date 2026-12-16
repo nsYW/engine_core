@@ -28,7 +28,8 @@ struct CpuTopologyInfo {
     uint32_t ccd_logical_count  = 0u;
 };
 
-using CpuTopology = CpuTopologyInfo;
+using CpuTopology    = CpuTopologyInfo;
+using OsTopologyInfo = CpuTopologyInfo;
 
 struct WorkerCapRecommendation {
     uint32_t normal_workers = 0;
@@ -144,6 +145,12 @@ int32_t ComputeSafeNormalWorkerCap(const CpuTopologyInfo& topo);
 WorkerCapRecommendation RecommendOptimalWorkers(const CpuTopologyInfo& topo,
                                                 uint32_t requested_normal,
                                                 uint32_t requested_low) noexcept;
+
+// Hybrid-CPU simulation worker budget: reserves 1 physical P-core for Main (perf_phys - 1),
+// safely overflows onto E-cores by +min(4, bg_phys / 4) when hybrid P+E with bg_phys >= 4,
+// degrades gracefully to (phys_cores - 1) on homogeneous CPUs, and clamps to [1, min(12, requested or 12)].
+uint32_t ComputeHybridSimWorkerBudget(const OsTopologyInfo& topo,
+                                      uint32_t requested_workers = 0u) noexcept;
 
 // True on hybrid/asymmetric-L3/Steam Deck topologies where worker spin-hold starves the main thread.
 bool ShouldDisableWorkerSpinHold(const CpuTopologyInfo& topo);

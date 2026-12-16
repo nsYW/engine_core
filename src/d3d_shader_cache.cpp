@@ -104,15 +104,50 @@ struct RamCacheState {
 };
 
 // Intentionally immortal singletons so late process-exit callers never touch destroyed containers.
+// Lock-free 3-state atomic init avoids MSVC _Init_thread_header TLS locks.
+std::atomic<int>                              g_ram_cache_state{0};
+RamCacheState*                                g_ram_cache_ptr = nullptr;
+std::atomic<int>                              g_spool_slot_state{0};
+std::shared_ptr<eng::save::AsyncCommitSpool>* g_spool_slot_ptr = nullptr;
+
 RamCacheState& GetRamCache() noexcept {
-    static RamCacheState* const s_cache = new RamCacheState();
-    return *s_cache;
+    if (g_ram_cache_state.load(std::memory_order_acquire) != 2) {
+        for (;;) {
+            int st = g_ram_cache_state.load(std::memory_order_acquire);
+            if (st == 2) break;
+            if (st == 1) {
+                YieldProcessor();
+                SwitchToThread();
+                continue;
+            }
+            if (g_ram_cache_state.compare_exchange_strong(st, 1, std::memory_order_acq_rel)) {
+                g_ram_cache_ptr = new RamCacheState();
+                g_ram_cache_state.store(2, std::memory_order_release);
+                break;
+            }
+        }
+    }
+    return *g_ram_cache_ptr;
 }
 
 std::shared_ptr<eng::save::AsyncCommitSpool>& GetSpoolSlot() noexcept {
-    static std::shared_ptr<eng::save::AsyncCommitSpool>* const s_slot =
-        new std::shared_ptr<eng::save::AsyncCommitSpool>();
-    return *s_slot;
+    if (g_spool_slot_state.load(std::memory_order_acquire) != 2) {
+        for (;;) {
+            int st = g_spool_slot_state.load(std::memory_order_acquire);
+            if (st == 2) break;
+            if (st == 1) {
+                YieldProcessor();
+                SwitchToThread();
+                continue;
+            }
+            if (g_spool_slot_state.compare_exchange_strong(st, 1, std::memory_order_acq_rel)) {
+                g_spool_slot_ptr = new std::shared_ptr<eng::save::AsyncCommitSpool>();
+                g_spool_slot_state.store(2, std::memory_order_release);
+                break;
+            }
+        }
+    }
+    return *g_spool_slot_ptr;
 }
 
 bool IsDllShutdownInProgress() noexcept {

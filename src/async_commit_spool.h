@@ -49,6 +49,12 @@ public:
     bool submit(SaveCommitRequest req);
 
     void barrier_flush();
+    bool barrier_flush_timeout(uint32_t timeout_ms) noexcept;
+
+    // Opt-in idempotent registration for synchronous drain before process ExitProcess().
+    // Automatically unregistered in ~AsyncCommitSpool().
+    bool RegisterForProcessExitFlush() noexcept;
+    void UnregisterFromProcessExitFlush() noexcept;
 
     // Pass process_terminating=true ONLY in DllMain(DLL_PROCESS_DETACH, lpvReserved != nullptr) to avoid Loader Lock deadlocks.
     void shutdown(bool process_terminating = false);
@@ -87,5 +93,13 @@ private:
     std::atomic<bool>             terminating_{false};
     std::atomic<uint32_t>         worker_tid_{0u};
 };
+
+// Idempotently patches host_module_base's KERNEL32.dll!ExitProcess IAT slot so all registered
+// AsyncCommitSpool instances drain synchronously before process termination.
+bool InstallProcessExitFlushBarrier(uintptr_t host_module_base) noexcept;
+
+// Drains every spool currently registered via RegisterForProcessExitFlush() up to timeout_ms total.
+// Returns true if all registered spools completed pending commits within timeout_ms.
+bool FlushAllRegisteredSpools(uint32_t timeout_ms = 15000u) noexcept;
 
 } // namespace eng::save

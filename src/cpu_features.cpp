@@ -5,11 +5,15 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <intrin.h>
+#include <atomic>
 #include "cpu_features.h"
 
 namespace eng::cpu {
 
 namespace {
+
+std::atomic<int> g_features_state{0}; // 0=uninit, 1=initing, 2=ready
+CpuFeatures      g_features{};
 
 CpuFeatures DetectCpuFeaturesOnce() {
     CpuFeatures f{};
@@ -54,8 +58,24 @@ CpuFeatures DetectCpuFeaturesOnce() {
 }
 
 const CpuFeatures& GetCpuFeatures() {
-    static const CpuFeatures s_features = DetectCpuFeaturesOnce();
-    return s_features;
+    if (g_features_state.load(std::memory_order_acquire) != 2) {
+        int expected = 0;
+        if (g_features_state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+            g_features = DetectCpuFeaturesOnce();
+            g_features_state.store(2, std::memory_order_release);
+        } else {
+            uint32_t spins = 0u;
+            while (g_features_state.load(std::memory_order_acquire) != 2) {
+                if (spins < 64u) {
+                    YieldProcessor();
+                    ++spins;
+                } else {
+                    SwitchToThread();
+                }
+            }
+        }
+    }
+    return g_features;
 }
 
 }

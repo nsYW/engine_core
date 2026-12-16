@@ -3,6 +3,7 @@
 
 #include "async_commit_spool.h"
 #include "fpu_guard.h"
+#include "hook_util.h"
 #include "os_tune.h"
 
 #include <utility>
@@ -15,7 +16,32 @@ static_assert(sizeof(SRWLOCK) == sizeof(void*), "SRWLOCK must be pointer-sized")
 static_assert(sizeof(CONDITION_VARIABLE) == sizeof(void*), "CONDITION_VARIABLE must be pointer-sized");
 static_assert(sizeof(DWORD) == sizeof(uint32_t), "DWORD must be 32-bit");
 
-constexpr DWORD kWriteChunkBytes = 64u * 1024u * 1024u; // 64 MiB per WriteFile call
+constexpr DWORD  kWriteChunkBytes = 64u * 1024u * 1024u; // 64 MiB per WriteFile call
+constexpr size_t kMaxExitSpools   = 64u;
+
+struct ExitSpoolSlot {
+    std::atomic<uintptr_t> ptr{0u};     // 0=empty, 1=removing, >1=AsyncCommitSpool*
+    std::atomic<uint32_t>  readers{0u}; // active FlushAllRegisteredSpools readers
+};
+
+using FnExitProcess = void(WINAPI*)(UINT);
+
+ExitSpoolSlot               g_exit_spools[kMaxExitSpools]{};
+std::atomic<int>            g_exit_barrier_state{0}; // 0=uninit, 1=installing, 2=installed
+std::atomic<FnExitProcess>  g_orig_exit_process{nullptr};
+std::atomic<bool>           g_exit_flush_entered{false};
+
+void WINAPI DetourExitProcessFlushBarrier(UINT exit_code) {
+    if (!g_exit_flush_entered.exchange(true, std::memory_order_acq_rel)) {
+        (void)FlushAllRegisteredSpools(15000u);
+    }
+    const FnExitProcess orig = g_orig_exit_process.load(std::memory_order_acquire);
+    if (orig) {
+        orig(exit_code);
+    } else {
+        ::ExitProcess(exit_code);
+    }
+}
 
 std::atomic<uint64_t> g_commit_temp_seq{0u};
 
@@ -300,6 +326,7 @@ AsyncCommitSpool::AsyncCommitSpool(size_t max_queue_depth) noexcept
 }
 
 AsyncCommitSpool::~AsyncCommitSpool() {
+    UnregisterFromProcessExitFlush();
     shutdown(IsDllShutdownInProgress());
 }
 
@@ -573,18 +600,203 @@ bool AsyncCommitSpool::submit(SaveCommitRequest req) {
 }
 
 void AsyncCommitSpool::barrier_flush() {
-    if (terminating_.load(std::memory_order_acquire)) return;
+    (void)barrier_flush_timeout(INFINITE);
+}
+
+bool AsyncCommitSpool::barrier_flush_timeout(uint32_t timeout_ms) noexcept {
+    if (terminating_.load(std::memory_order_acquire)) return false;
     if (static_cast<uint32_t>(GetCurrentThreadId()) == worker_tid_.load(std::memory_order_acquire)) {
-        return;
+        return true;
     }
 
     auto* srw     = reinterpret_cast<SRWLOCK*>(&srw_storage_);
     auto* cv_idle = reinterpret_cast<CONDITION_VARIABLE*>(&cv_idle_storage_);
 
     ScopedSrwExclusive lk(srw);
-    while (pending_jobs_ > 0u && !terminating_.load(std::memory_order_acquire)) {
-        SleepConditionVariableSRW(cv_idle, srw, INFINITE, 0u);
+    if (pending_jobs_ == 0u) {
+        return true;
     }
+    if (timeout_ms == INFINITE) {
+        while (pending_jobs_ > 0u && !terminating_.load(std::memory_order_acquire)) {
+            SleepConditionVariableSRW(cv_idle, srw, INFINITE, 0u);
+        }
+        return (pending_jobs_ == 0u);
+    }
+
+    const uint64_t deadline = GetTickCount64() + static_cast<uint64_t>(timeout_ms);
+    while (pending_jobs_ > 0u && !terminating_.load(std::memory_order_acquire)) {
+        const uint64_t now = GetTickCount64();
+        if (now >= deadline) {
+            return false;
+        }
+        const uint64_t rem = deadline - now;
+        const DWORD wait_ms = (rem > 0xFFFFFFFEULL) ? 0xFFFFFFFEu : static_cast<DWORD>(rem);
+        if (!SleepConditionVariableSRW(cv_idle, srw, wait_ms, 0u)) {
+            if (GetLastError() == ERROR_TIMEOUT) {
+                return (pending_jobs_ == 0u);
+            }
+        }
+    }
+    return (pending_jobs_ == 0u);
+}
+
+bool AsyncCommitSpool::RegisterForProcessExitFlush() noexcept {
+    const uintptr_t self = reinterpret_cast<uintptr_t>(this);
+    for (size_t i = 0u; i < kMaxExitSpools; ++i) {
+        if (g_exit_spools[i].ptr.load(std::memory_order_acquire) == self) {
+            return true;
+        }
+    }
+
+    size_t claimed = kMaxExitSpools;
+    for (size_t i = 0u; i < kMaxExitSpools; ++i) {
+        uintptr_t expected = 0u;
+        if (g_exit_spools[i].ptr.compare_exchange_strong(
+                expected, self, std::memory_order_seq_cst, std::memory_order_relaxed)) {
+            claimed = i;
+            break;
+        }
+        if (expected == self) {
+            return true;
+        }
+    }
+    if (claimed == kMaxExitSpools) {
+        return false;
+    }
+
+    // Deduplicate if a concurrent call registered the same spool in an earlier slot.
+    for (size_t i = 0u; i < claimed; ++i) {
+        if (g_exit_spools[i].ptr.load(std::memory_order_seq_cst) == self) {
+            uintptr_t expected = self;
+            if (g_exit_spools[claimed].ptr.compare_exchange_strong(
+                    expected, 1u, std::memory_order_seq_cst, std::memory_order_relaxed)) {
+                uint32_t spins = 0u;
+                while (g_exit_spools[claimed].readers.load(std::memory_order_acquire) != 0u) {
+                    if (spins < 64u) {
+                        YieldProcessor();
+                        ++spins;
+                    } else {
+                        SwitchToThread();
+                    }
+                }
+                g_exit_spools[claimed].ptr.store(0u, std::memory_order_release);
+            }
+            return true;
+        }
+    }
+    return true;
+}
+
+void AsyncCommitSpool::UnregisterFromProcessExitFlush() noexcept {
+    const uintptr_t self = reinterpret_cast<uintptr_t>(this);
+    const bool dll_shutdown = IsDllShutdownInProgress();
+    for (size_t i = 0u; i < kMaxExitSpools; ++i) {
+        uintptr_t expected = self;
+        if (g_exit_spools[i].ptr.compare_exchange_strong(
+                expected, dll_shutdown ? 0u : 1u,
+                std::memory_order_seq_cst, std::memory_order_relaxed)) {
+            if (!dll_shutdown) {
+                uint32_t spins = 0u;
+                while (g_exit_spools[i].readers.load(std::memory_order_acquire) != 0u) {
+                    if (spins < 64u) {
+                        YieldProcessor();
+                        ++spins;
+                    } else {
+                        SwitchToThread();
+                    }
+                }
+                g_exit_spools[i].ptr.store(0u, std::memory_order_release);
+            }
+        }
+    }
+}
+
+bool FlushAllRegisteredSpools(uint32_t timeout_ms) noexcept {
+    const bool bounded = (timeout_ms != INFINITE);
+    const uint64_t deadline = bounded ? (GetTickCount64() + static_cast<uint64_t>(timeout_ms)) : 0ULL;
+    bool all_drained = true;
+
+    for (size_t i = 0u; i < kMaxExitSpools; ++i) {
+        g_exit_spools[i].readers.fetch_add(1u, std::memory_order_seq_cst);
+        const uintptr_t raw = g_exit_spools[i].ptr.load(std::memory_order_seq_cst);
+        if (raw > 1u) {
+            uint32_t rem_ms = INFINITE;
+            if (bounded) {
+                const uint64_t now = GetTickCount64();
+                if (now >= deadline) {
+                    rem_ms = 0u;
+                } else {
+                    const uint64_t diff = deadline - now;
+                    rem_ms = (diff > 0xFFFFFFFEULL) ? 0xFFFFFFFEu : static_cast<uint32_t>(diff);
+                }
+            }
+            auto* sp = reinterpret_cast<AsyncCommitSpool*>(raw);
+            if (!sp->barrier_flush_timeout(rem_ms)) {
+                all_drained = false;
+            }
+        }
+        g_exit_spools[i].readers.fetch_sub(1u, std::memory_order_release);
+    }
+    return all_drained;
+}
+
+bool InstallProcessExitFlushBarrier(uintptr_t host_module_base) noexcept {
+    const uintptr_t base = host_module_base
+        ? host_module_base
+        : reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+    if (!base) return false;
+
+    for (;;) {
+        int st = g_exit_barrier_state.load(std::memory_order_acquire);
+        if (st == 2) return true;
+        if (st == 1) {
+            YieldProcessor();
+            SwitchToThread();
+            continue;
+        }
+        if (g_exit_barrier_state.compare_exchange_strong(st, 1, std::memory_order_acq_rel)) {
+            break;
+        }
+    }
+
+    struct ResetGuard {
+        bool committed = false;
+        ~ResetGuard() noexcept {
+            if (!committed) {
+                g_exit_barrier_state.store(0, std::memory_order_release);
+            }
+        }
+    } guard;
+
+    const uintptr_t slot = perf_hook::ResolveIatSlotSafe(base, "kernel32.dll", "ExitProcess");
+    if (!slot) return false;
+
+    void* pre = nullptr;
+    if (!perf_hook::SafeReadBytes(slot, &pre, sizeof(pre)) || !pre) {
+        return false;
+    }
+
+    if (pre == reinterpret_cast<void*>(&DetourExitProcessFlushBarrier)) {
+        guard.committed = true;
+        g_exit_barrier_state.store(2, std::memory_order_release);
+        return true;
+    }
+
+    g_orig_exit_process.store(reinterpret_cast<FnExitProcess>(pre), std::memory_order_release);
+    void* iat_orig = pre;
+    if (!perf_hook::InstallIatHook("IAT!ExitProcess(AsyncCommitSpoolBarrier)",
+                                   base, "kernel32.dll", "ExitProcess",
+                                   reinterpret_cast<void*>(&DetourExitProcessFlushBarrier),
+                                   &iat_orig, true)) {
+        return false;
+    }
+    if (iat_orig && iat_orig != reinterpret_cast<void*>(&DetourExitProcessFlushBarrier)) {
+        g_orig_exit_process.store(reinterpret_cast<FnExitProcess>(iat_orig), std::memory_order_release);
+    }
+
+    guard.committed = true;
+    g_exit_barrier_state.store(2, std::memory_order_release);
+    return true;
 }
 
 void AsyncCommitSpool::shutdown(bool process_terminating) {

@@ -103,16 +103,37 @@ private:
     bool     locked_;
 };
 
+std::atomic<int>        g_qpc_freq_state{0};
+int64_t                 g_qpc_freq = 1LL;
+std::atomic<int>        g_prefetch_vm_state{0};
+PrefetchVirtualMemoryFn g_prefetch_vm_fn = nullptr;
+std::atomic<int>        g_alloc_gran_state{0};
+DWORD                   g_alloc_granularity = 65536u;
+
 uint64_t QueryMonotonicMicros() noexcept {
-    static const int64_t freq = []() noexcept -> int64_t {
-        LARGE_INTEGER li{};
-        QueryPerformanceFrequency(&li);
-        return (li.QuadPart > 0) ? li.QuadPart : 1;
-    }();
+    if (g_qpc_freq_state.load(std::memory_order_acquire) != 2) {
+        int expected = 0;
+        if (g_qpc_freq_state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+            LARGE_INTEGER li{};
+            QueryPerformanceFrequency(&li);
+            g_qpc_freq = (li.QuadPart > 0) ? li.QuadPart : 1LL;
+            g_qpc_freq_state.store(2, std::memory_order_release);
+        } else {
+            uint32_t spins = 0u;
+            while (g_qpc_freq_state.load(std::memory_order_acquire) != 2) {
+                if (spins < 64u) {
+                    YieldProcessor();
+                    ++spins;
+                } else {
+                    SwitchToThread();
+                }
+            }
+        }
+    }
     LARGE_INTEGER now{};
     QueryPerformanceCounter(&now);
     const uint64_t ticks = (now.QuadPart > 0) ? static_cast<uint64_t>(now.QuadPart) : 0u;
-    const uint64_t f     = static_cast<uint64_t>(freq);
+    const uint64_t f     = static_cast<uint64_t>(g_qpc_freq);
     const uint64_t sec   = ticks / f;
     const uint64_t rem   = ticks % f;
     return sec * 1000000ULL + (rem * 1000000ULL) / f;
@@ -134,24 +155,50 @@ bool IsDllShutdownInProgress() noexcept {
 }
 
 PrefetchVirtualMemoryFn ResolvePrefetchVirtualMemory() noexcept {
-    static const PrefetchVirtualMemoryFn fn = []() noexcept -> PrefetchVirtualMemoryFn {
-        const HMODULE hK32 = GetModuleHandleW(L"kernel32.dll");
-        if (!hK32) {
-            return nullptr;
+    if (g_prefetch_vm_state.load(std::memory_order_acquire) != 2) {
+        int expected = 0;
+        if (g_prefetch_vm_state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+            const HMODULE hK32 = GetModuleHandleW(L"kernel32.dll");
+            g_prefetch_vm_fn = hK32
+                ? reinterpret_cast<PrefetchVirtualMemoryFn>(GetProcAddress(hK32, "PrefetchVirtualMemory"))
+                : nullptr;
+            g_prefetch_vm_state.store(2, std::memory_order_release);
+        } else {
+            uint32_t spins = 0u;
+            while (g_prefetch_vm_state.load(std::memory_order_acquire) != 2) {
+                if (spins < 64u) {
+                    YieldProcessor();
+                    ++spins;
+                } else {
+                    SwitchToThread();
+                }
+            }
         }
-        return reinterpret_cast<PrefetchVirtualMemoryFn>(
-            GetProcAddress(hK32, "PrefetchVirtualMemory"));
-    }();
-    return fn;
+    }
+    return g_prefetch_vm_fn;
 }
 
 DWORD QueryAllocationGranularity() noexcept {
-    static const DWORD granularity = []() noexcept -> DWORD {
-        SYSTEM_INFO si{};
-        GetSystemInfo(&si);
-        return (si.dwAllocationGranularity != 0u) ? si.dwAllocationGranularity : 65536u;
-    }();
-    return granularity;
+    if (g_alloc_gran_state.load(std::memory_order_acquire) != 2) {
+        int expected = 0;
+        if (g_alloc_gran_state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+            SYSTEM_INFO si{};
+            GetSystemInfo(&si);
+            g_alloc_granularity = (si.dwAllocationGranularity != 0u) ? si.dwAllocationGranularity : 65536u;
+            g_alloc_gran_state.store(2, std::memory_order_release);
+        } else {
+            uint32_t spins = 0u;
+            while (g_alloc_gran_state.load(std::memory_order_acquire) != 2) {
+                if (spins < 64u) {
+                    YieldProcessor();
+                    ++spins;
+                } else {
+                    SwitchToThread();
+                }
+            }
+        }
+    }
+    return g_alloc_granularity;
 }
 
 wchar_t AsciiLowerW(wchar_t ch) noexcept {
