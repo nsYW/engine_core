@@ -108,17 +108,6 @@ uint64_t SafeDeltaUs(uint64_t t1, uint64_t t0) noexcept {
     return (t1 >= t0) ? (t1 - t0) : 0u;
 }
 
-bool IsDllShutdownInProgress() noexcept {
-    using RtlDllShutdownInProgressFn = BOOLEAN(NTAPI*)(void);
-    const HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll");
-    if (!hNtdll) {
-        return false;
-    }
-    const auto fn = reinterpret_cast<RtlDllShutdownInProgressFn>(
-        GetProcAddress(hNtdll, "RtlDllShutdownInProgress"));
-    return fn != nullptr && fn() != 0;
-}
-
 bool WriteAllBytes(HANDLE hFile, const uint8_t* data, size_t len, uint64_t& total_written) noexcept {
     size_t offset = 0u;
     while (offset < len) {
@@ -327,7 +316,7 @@ AsyncCommitSpool::AsyncCommitSpool(size_t max_queue_depth) noexcept
 
 AsyncCommitSpool::~AsyncCommitSpool() {
     UnregisterFromProcessExitFlush();
-    shutdown(IsDllShutdownInProgress());
+    shutdown(eng::os::IsDllShutdownInProgress());
 }
 
 unsigned long __stdcall AsyncCommitSpool::WorkerThreadEntry(void* param) {
@@ -718,7 +707,7 @@ bool AsyncCommitSpool::RegisterForProcessExitFlush() noexcept {
 
 void AsyncCommitSpool::UnregisterFromProcessExitFlush() noexcept {
     const uintptr_t self = reinterpret_cast<uintptr_t>(this);
-    const bool dll_shutdown = IsDllShutdownInProgress();
+    const bool dll_shutdown = eng::os::IsDllShutdownInProgress();
     for (size_t i = 0u; i < kMaxExitSpools; ++i) {
         uintptr_t expected = self;
         if (g_exit_spools[i].ptr.compare_exchange_strong(

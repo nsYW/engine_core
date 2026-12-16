@@ -5,6 +5,7 @@
 #include "async_commit_spool.h"
 #include "async_log.h"
 #include "hook_util.h"
+#include "os_tune.h"
 #include "sig_engine.h"
 
 #include <atomic>
@@ -150,15 +151,6 @@ std::shared_ptr<eng::save::AsyncCommitSpool>& GetSpoolSlot() noexcept {
     return *g_spool_slot_ptr;
 }
 
-bool IsDllShutdownInProgress() noexcept {
-    using FnRtlDllShutdownInProgress = BOOLEAN(NTAPI*)(void);
-    const HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll");
-    if (!hNtdll) return false;
-    const auto fn = reinterpret_cast<FnRtlDllShutdownInProgress>(
-        GetProcAddress(hNtdll, "RtlDllShutdownInProgress"));
-    return fn != nullptr && fn() != 0;
-}
-
 bool RamCacheLookup(const ShaderCacheKey& key, std::vector<uint8_t>& out_bytes) {
     out_bytes.clear();
     AcquireSRWLockExclusive(&g_ram_cache_lock);
@@ -260,16 +252,8 @@ uint64_t ComputeCompilerSalt(HMODULE hComp) noexcept {
     salt = sig_engine::Fnv1a64(&pe_timestamp, sizeof(pe_timestamp), salt);
     salt = sig_engine::Fnv1a64(&pe_size_of_image, sizeof(pe_size_of_image), salt);
 
-    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-    if (ntdll) {
-        using FnWineGetVersion = const char* (*)();
-        auto fn_wine = reinterpret_cast<FnWineGetVersion>(GetProcAddress(ntdll, "wine_get_version"));
-        if (fn_wine) {
-            const char* ver = fn_wine();
-            if (ver && ver[0] != '\0') {
-                salt = sig_engine::Fnv1a64(ver, std::strlen(ver), salt);
-            }
-        }
+    if (const char* ver = eng::os::GetWineVersion(); ver && ver[0] != '\0') {
+        salt = sig_engine::Fnv1a64(ver, std::strlen(ver), salt);
     }
     return salt;
 }
@@ -435,7 +419,7 @@ bool EnqueueAsyncShaderBlobWrite(const wchar_t* cache_dir,
     if (!cache_dir || !cache_dir[0] || !data || size == 0u || size > kMaxCachedBlobBytes) {
         return false;
     }
-    if (IsDllShutdownInProgress()) return false;
+    if (eng::os::IsDllShutdownInProgress()) return false;
 
     // Non-blocking backpressure guard: never stall the main/render thread if disk queue is saturated
     // (the compiled blob is already resident in the in-RAM hot cache for this launch).
@@ -826,7 +810,7 @@ void ShutdownD3DShaderCache() {
     spool = std::move(GetSpoolSlot());
     ReleaseSRWLockExclusive(&g_spool_lock);
 
-    const bool terminating = IsDllShutdownInProgress();
+    const bool terminating = eng::os::IsDllShutdownInProgress();
     if (spool) {
         spool->shutdown(terminating);
     }

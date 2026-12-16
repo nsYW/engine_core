@@ -39,6 +39,10 @@ struct WorkerCapRecommendation {
 // Loader-Lock safe: detects topology/LargePages and disables Win11 EcoQoS without spawning threads.
 void InitOsTune();
 
+bool        IsDllShutdownInProgress() noexcept;
+bool        IsWineEnvironment() noexcept;
+const char* GetWineVersion() noexcept;
+
 // Dynamically resolves SetProcessInformation (Win7-safe) to disable EcoQoS/timer throttling and boost priority.
 bool DisableBackgroundTimerThrottleAndBoostPriority() noexcept;
 

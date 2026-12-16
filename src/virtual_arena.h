@@ -32,6 +32,24 @@ void FreeWxDualMap(WxDualMap& region) noexcept;
 
 bool FlushCodeView(const WxDualMap& region, size_t offset = 0, size_t bytes = 0) noexcept;
 
+using FnRtlAddGrowableFunctionTable = DWORD(NTAPI*)(
+    PVOID* DynamicTable,
+    PRUNTIME_FUNCTION FunctionTable,
+    DWORD EntryCount,
+    DWORD MaximumEntryCount,
+    ULONG_PTR RangeBase,
+    ULONG_PTR RangeEnd);
+using FnRtlGrowFunctionTable           = VOID(NTAPI*)(PVOID DynamicTable, DWORD NewEntryCount);
+using FnRtlDeleteGrowableFunctionTable = VOID(NTAPI*)(PVOID DynamicTable);
+
+struct GrowableFunctionTableApi {
+    FnRtlAddGrowableFunctionTable    add_table    = nullptr;
+    FnRtlGrowFunctionTable           grow_table   = nullptr;
+    FnRtlDeleteGrowableFunctionTable delete_table = nullptr;
+};
+
+const GrowableFunctionTableApi& GetGrowableFunctionTableApi() noexcept;
+
 // Registers/unregisters leaf x64 RUNTIME_FUNCTION + UNWIND_INFO via ntdll!RtlAddGrowableFunctionTable.
 bool RegisterGrowableUnwindTable(WxDualMap& region, size_t code_offset = 0, size_t code_size = 0) noexcept;
 void UnregisterGrowableUnwindTable(WxDualMap& region, bool process_terminating = false) noexcept;

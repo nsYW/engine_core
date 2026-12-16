@@ -190,19 +190,10 @@ static_assert(sizeof(std::atomic<int32_t>) == sizeof(int32_t), "atomic<int32_t> 
 static_assert(sizeof(std::atomic<uint32_t>) == sizeof(uint32_t), "atomic<uint32_t> must be 4 bytes for WaitOnAddress");
 static_assert(sizeof(std::atomic<uint64_t>) == sizeof(uint64_t), "atomic<uint64_t> must be 8 bytes");
 
-bool IsDllShutdownInProgress() noexcept {
-    using FnRtlDllShutdownInProgress = BOOLEAN(NTAPI*)(void);
-    const HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll");
-    if (!hNtdll) return false;
-    const auto fn = reinterpret_cast<FnRtlDllShutdownInProgress>(
-        GetProcAddress(hNtdll, "RtlDllShutdownInProgress"));
-    return fn != nullptr && fn() != 0;
-}
-
 } // namespace
 
 DeterministicPool::~DeterministicPool() {
-    if (IsDllShutdownInProgress()) {
+    if (eng::os::IsDllShutdownInProgress()) {
         Shutdown(true, false);
         if (aux_safe_to_free_) {
             FreeAuxBuffers();

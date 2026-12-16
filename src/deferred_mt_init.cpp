@@ -4,6 +4,7 @@
 
 #include "deferred_mt_init.h"
 #include "hook_util.h"
+#include "os_tune.h"
 
 #include <atomic>
 #include <cstring>
@@ -85,11 +86,6 @@ uint32_t CountCurrentProcessThreads() noexcept {
     return 0u;
 }
 
-bool IsWineProton() noexcept {
-    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-    return ntdll && GetProcAddress(ntdll, "wine_get_version") != nullptr;
-}
-
 bool IsEarlyProcessStartup(bool has_dynamic_crt, bool has_steamstub_bind) noexcept {
     FILETIME ft_create{}, ft_exit{}, ft_kernel{}, ft_user{};
     if (!GetProcessTimes(GetCurrentProcess(), &ft_create, &ft_exit, &ft_kernel, &ft_user)) {
@@ -110,7 +106,7 @@ bool IsEarlyProcessStartup(bool has_dynamic_crt, bool has_steamstub_bind) noexce
         return true;
     }
     if (user_100ns < kMaxOverlayEarlyUserTime100ns) {
-        if (thread_count <= 4u || IsWineProton() || !has_dynamic_crt || has_steamstub_bind) {
+        if (thread_count <= 4u || eng::os::IsWineEnvironment() || !has_dynamic_crt || has_steamstub_bind) {
             return true;
         }
     }

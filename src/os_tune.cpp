@@ -44,6 +44,20 @@ using FnSetThreadSelectedCpuSets   = BOOL(WINAPI*)(HANDLE, const ULONG*, ULONG);
 FnGetSystemCpuSetInformation g_pGetCpuSets = nullptr;
 FnSetThreadSelectedCpuSets   g_pSetThreadCpuSets = nullptr;
 
+std::atomic<uintptr_t> g_rtl_dll_shutdown_fn{0u};
+std::atomic<uintptr_t> g_wine_get_version_fn{0u};
+
+uintptr_t ResolveWineGetVersionAddr() noexcept {
+    uintptr_t p = g_wine_get_version_fn.load(std::memory_order_acquire);
+    if (p == 0u) {
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        void* sym = ntdll ? reinterpret_cast<void*>(GetProcAddress(ntdll, "wine_get_version")) : nullptr;
+        p = sym ? reinterpret_cast<uintptr_t>(sym) : 1u;
+        g_wine_get_version_fn.store(p, std::memory_order_release);
+    }
+    return p;
+}
+
 bool DisableEcoQos(bool* out_timer_throttle_disabled = nullptr) noexcept {
     if (out_timer_throttle_disabled) *out_timer_throttle_disabled = false;
     struct PowerThrottlingStateLocal {
@@ -205,8 +219,7 @@ uint64_t EstimateTscKhz(int max_leaf) noexcept {
 }
 
 void DetectCpuPlatformQuirks(CpuTopologyInfo& topo) {
-    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-    if (ntdll && GetProcAddress(ntdll, "wine_get_version") != nullptr) {
+    if (IsWineEnvironment()) {
         topo.is_wine_proton = true;
     }
     char deck_env[16] = {};
@@ -244,6 +257,30 @@ void DetectCpuPlatformQuirks(CpuTopologyInfo& topo) {
     }
 }
 
+}
+
+bool IsDllShutdownInProgress() noexcept {
+    using FnRtlDllShutdownInProgress = BOOLEAN(NTAPI*)(void);
+    uintptr_t p = g_rtl_dll_shutdown_fn.load(std::memory_order_acquire);
+    if (p == 0u) {
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        void* sym = ntdll ? reinterpret_cast<void*>(GetProcAddress(ntdll, "RtlDllShutdownInProgress")) : nullptr;
+        p = sym ? reinterpret_cast<uintptr_t>(sym) : 1u;
+        g_rtl_dll_shutdown_fn.store(p, std::memory_order_release);
+    }
+    if (p == 1u) return false;
+    return reinterpret_cast<FnRtlDllShutdownInProgress>(p)() != 0;
+}
+
+bool IsWineEnvironment() noexcept {
+    return ResolveWineGetVersionAddr() != 1u;
+}
+
+const char* GetWineVersion() noexcept {
+    using FnWineGetVersion = const char*(__cdecl*)(void);
+    const uintptr_t p = ResolveWineGetVersionAddr();
+    if (p == 1u) return nullptr;
+    return reinterpret_cast<FnWineGetVersion>(p)();
 }
 
 void InitOsTune() {

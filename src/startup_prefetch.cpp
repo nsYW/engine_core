@@ -143,17 +143,6 @@ uint64_t SafeDeltaUs(uint64_t t1, uint64_t t0) noexcept {
     return (t1 >= t0) ? (t1 - t0) : 0u;
 }
 
-bool IsDllShutdownInProgress() noexcept {
-    using RtlDllShutdownInProgressFn = BOOLEAN(NTAPI*)(void);
-    const HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll");
-    if (!hNtdll) {
-        return false;
-    }
-    const auto fn = reinterpret_cast<RtlDllShutdownInProgressFn>(
-        GetProcAddress(hNtdll, "RtlDllShutdownInProgress"));
-    return fn != nullptr && fn() != 0;
-}
-
 PrefetchVirtualMemoryFn ResolvePrefetchVirtualMemory() noexcept {
     if (g_prefetch_vm_state.load(std::memory_order_acquire) != 2) {
         int expected = 0;
@@ -833,7 +822,7 @@ StartupPrefetchEngine::StartupPrefetchEngine(size_t max_entries) noexcept
 }
 
 StartupPrefetchEngine::~StartupPrefetchEngine() {
-    shutdown(IsDllShutdownInProgress());
+    shutdown(eng::os::IsDllShutdownInProgress());
 }
 
 std::wstring StartupPrefetchEngine::normalize_path(std::wstring_view raw_path) {

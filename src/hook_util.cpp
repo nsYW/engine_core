@@ -54,22 +54,10 @@ constexpr unsigned char kLeafWrapperUnwindInfo[20] = {
 
 using FnVirtualAlloc2 = PVOID(WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);
 using FnNtQuerySystemInfo = NTSTATUS(NTAPI*)(SYSTEM_INFORMATION_CLASS, PVOID, ULONG, PULONG);
-using FnRtlAddGrowableFunctionTable = DWORD(NTAPI*)(
-    PVOID* DynamicTable,
-    PRUNTIME_FUNCTION FunctionTable,
-    DWORD EntryCount,
-    DWORD MaximumEntryCount,
-    ULONG_PTR RangeBase,
-    ULONG_PTR RangeEnd);
-using FnRtlGrowFunctionTable = VOID(NTAPI*)(PVOID DynamicTable, DWORD NewEntryCount);
-using FnRtlDeleteGrowableFunctionTable = VOID(NTAPI*)(PVOID DynamicTable);
 
-std::atomic<int>                 g_os_api_state{0};
-FnVirtualAlloc2                  g_pVirtualAlloc2                  = nullptr;
-FnNtQuerySystemInfo              g_pNtQuerySystemInfo              = nullptr;
-FnRtlAddGrowableFunctionTable    g_pRtlAddGrowableFunctionTable    = nullptr;
-FnRtlGrowFunctionTable           g_pRtlGrowFunctionTable           = nullptr;
-FnRtlDeleteGrowableFunctionTable g_pRtlDeleteGrowableFunctionTable = nullptr;
+std::atomic<int>    g_os_api_state{0};
+FnVirtualAlloc2     g_pVirtualAlloc2     = nullptr;
+FnNtQuerySystemInfo g_pNtQuerySystemInfo = nullptr;
 
 void EnsureOsApisResolved() noexcept {
     if (g_os_api_state.load(std::memory_order_acquire) == 2) return;
@@ -83,13 +71,8 @@ void EnsureOsApisResolved() noexcept {
         if (nt) {
             g_pNtQuerySystemInfo = reinterpret_cast<FnNtQuerySystemInfo>(
                 GetProcAddress(nt, "NtQuerySystemInformation"));
-            g_pRtlAddGrowableFunctionTable = reinterpret_cast<FnRtlAddGrowableFunctionTable>(
-                GetProcAddress(nt, "RtlAddGrowableFunctionTable"));
-            g_pRtlGrowFunctionTable = reinterpret_cast<FnRtlGrowFunctionTable>(
-                GetProcAddress(nt, "RtlGrowFunctionTable"));
-            g_pRtlDeleteGrowableFunctionTable = reinterpret_cast<FnRtlDeleteGrowableFunctionTable>(
-                GetProcAddress(nt, "RtlDeleteGrowableFunctionTable"));
         }
+        (void)eng::mem::GetGrowableFunctionTableApi();
         eng::mem::WxDualMap warm_dummy{};
         (void)eng::mem::AllocNearWxDualMap(0u, 0u, warm_dummy, true);
         g_os_api_state.store(2, std::memory_order_release);
@@ -604,6 +587,7 @@ bool EnsureChunkWritable(PoolChunk& c, bool threads_suspended) {
 // or newly added leaf wrappers.
 // MUST ONLY be called when no other threads are suspended (acquires ntdll dynamic function table lock).
 void RegisterPendingUnwindTablesLocked() noexcept {
+    const auto& gft = eng::mem::GetGrowableFunctionTableApi();
     for (size_t i = 0; i < g_chunk_count; ++i) {
         PoolChunk& c = g_chunks[i];
         if (!c.rx_base) continue;
@@ -611,9 +595,9 @@ void RegisterPendingUnwindTablesLocked() noexcept {
         if (c.is_leaf_wrapper) {
             if (!c.leaf_rt_funcs || c.leaf_rt_count == 0u) continue;
             if (!c.unwind_registered) {
-                if (g_pRtlAddGrowableFunctionTable) {
+                if (gft.add_table) {
                     void* table = nullptr;
-                    const DWORD status = g_pRtlAddGrowableFunctionTable(
+                    const DWORD status = gft.add_table(
                         &table,
                         c.leaf_rt_funcs,
                         c.leaf_rt_count,
@@ -634,11 +618,11 @@ void RegisterPendingUnwindTablesLocked() noexcept {
                     c.leaf_rt_registered = c.leaf_rt_count;
                 }
             } else if (c.leaf_rt_registered < c.leaf_rt_count) {
-                if (g_pRtlGrowFunctionTable && c.unwind_table) {
+                if (gft.grow_table && c.unwind_table) {
                     MemoryBarrier();
-                    g_pRtlGrowFunctionTable(c.unwind_table, c.leaf_rt_count);
+                    gft.grow_table(c.unwind_table, c.leaf_rt_count);
                     c.leaf_rt_registered = c.leaf_rt_count;
-                } else if (!g_pRtlAddGrowableFunctionTable) {
+                } else if (!gft.add_table) {
                     for (uint32_t j = c.leaf_rt_registered; j < c.leaf_rt_count; ++j) {
                         RtlAddFunctionTable(&c.leaf_rt_funcs[j], 1u, reinterpret_cast<DWORD64>(c.rx_base));
                     }
@@ -648,9 +632,9 @@ void RegisterPendingUnwindTablesLocked() noexcept {
             continue;
         }
 
-        if (c.unwind_registered || !g_pRtlAddGrowableFunctionTable) continue;
+        if (c.unwind_registered || !gft.add_table) continue;
         void* table = nullptr;
-        const DWORD status = g_pRtlAddGrowableFunctionTable(
+        const DWORD status = gft.add_table(
             &table,
             &c.rt_func,
             1u,
@@ -1663,14 +1647,15 @@ bool SealNearPool() {
 void ShutdownNearPool(bool process_terminating) {
     if (process_terminating) return;
     EnsureOsApisResolved();
+    const auto& gft = eng::mem::GetGrowableFunctionTableApi();
     RegistryLockGuard lock;
     for (size_t i = 0; i < g_chunk_count; ++i) {
         PoolChunk& c = g_chunks[i];
         if (!c.unwind_registered) continue;
-        if (c.unwind_table && g_pRtlDeleteGrowableFunctionTable) {
-            g_pRtlDeleteGrowableFunctionTable(c.unwind_table);
+        if (c.unwind_table && gft.delete_table) {
+            gft.delete_table(c.unwind_table);
             c.unwind_table = nullptr;
-        } else if (c.is_leaf_wrapper && !g_pRtlAddGrowableFunctionTable && c.leaf_rt_funcs) {
+        } else if (c.is_leaf_wrapper && !gft.add_table && c.leaf_rt_funcs) {
             for (uint32_t j = 0u; j < c.leaf_rt_registered; ++j) {
                 RtlDeleteFunctionTable(&c.leaf_rt_funcs[j]);
             }

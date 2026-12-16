@@ -8,14 +8,6 @@ namespace eng::mem {
 
 namespace {
 
-using FnRtlAddGrowableFunctionTable = DWORD(NTAPI*)(
-    PVOID* DynamicTable,
-    PRUNTIME_FUNCTION FunctionTable,
-    DWORD EntryCount,
-    DWORD MaximumEntryCount,
-    ULONG_PTR RangeBase,
-    ULONG_PTR RangeEnd);
-using FnRtlDeleteGrowableFunctionTable = VOID(NTAPI*)(PVOID DynamicTable);
 using FnMapViewOfFile3 = PVOID(WINAPI*)(
     HANDLE FileMapping,
     HANDLE Process,
@@ -35,9 +27,8 @@ using FnVirtualAlloc2 = PVOID(WINAPI*)(
     MEM_EXTENDED_PARAMETER* ExtendedParameters,
     ULONG ParameterCount);
 
-std::atomic<int>                 g_unwind_fn_state{0};
-FnRtlAddGrowableFunctionTable    g_pRtlAddGrowableFunctionTable    = nullptr;
-FnRtlDeleteGrowableFunctionTable g_pRtlDeleteGrowableFunctionTable = nullptr;
+std::atomic<int>         g_unwind_fn_state{0};
+GrowableFunctionTableApi g_unwind_api{};
 
 std::atomic<int>                 g_near_api_state{0};
 FnMapViewOfFile3                 g_pMapViewOfFile3                 = nullptr;
@@ -176,25 +167,6 @@ uint8_t* AllocNearRwFallback(uintptr_t anchor_addr,
         }
     }
     return nullptr;
-}
-
-void EnsureUnwindApisResolved() noexcept {
-    if (g_unwind_fn_state.load(std::memory_order_acquire) == 2) return;
-    int exp = 0;
-    if (g_unwind_fn_state.compare_exchange_strong(exp, 1, std::memory_order_acq_rel)) {
-        HMODULE nt = GetModuleHandleW(L"ntdll.dll");
-        if (nt) {
-            g_pRtlAddGrowableFunctionTable = reinterpret_cast<FnRtlAddGrowableFunctionTable>(
-                GetProcAddress(nt, "RtlAddGrowableFunctionTable"));
-            g_pRtlDeleteGrowableFunctionTable = reinterpret_cast<FnRtlDeleteGrowableFunctionTable>(
-                GetProcAddress(nt, "RtlDeleteGrowableFunctionTable"));
-        }
-        g_unwind_fn_state.store(2, std::memory_order_release);
-    } else {
-        while (g_unwind_fn_state.load(std::memory_order_acquire) != 2) {
-            YieldProcessor();
-        }
-    }
 }
 
 bool AllocWxDualMapImpl(size_t min_bytes, bool prefer_large_pages, WxDualMap& out, bool strict_wx) noexcept {
@@ -388,6 +360,30 @@ bool FlushCodeView(const WxDualMap& region, size_t offset, size_t bytes) noexcep
     return FlushInstructionCache(GetCurrentProcess(), region.rx_base + offset, len) != FALSE;
 }
 
+const GrowableFunctionTableApi& GetGrowableFunctionTableApi() noexcept {
+    if (g_unwind_fn_state.load(std::memory_order_acquire) == 2) {
+        return g_unwind_api;
+    }
+    int exp = 0;
+    if (g_unwind_fn_state.compare_exchange_strong(exp, 1, std::memory_order_acq_rel)) {
+        HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+        if (nt) {
+            g_unwind_api.add_table = reinterpret_cast<FnRtlAddGrowableFunctionTable>(
+                GetProcAddress(nt, "RtlAddGrowableFunctionTable"));
+            g_unwind_api.grow_table = reinterpret_cast<FnRtlGrowFunctionTable>(
+                GetProcAddress(nt, "RtlGrowFunctionTable"));
+            g_unwind_api.delete_table = reinterpret_cast<FnRtlDeleteGrowableFunctionTable>(
+                GetProcAddress(nt, "RtlDeleteGrowableFunctionTable"));
+        }
+        g_unwind_fn_state.store(2, std::memory_order_release);
+    } else {
+        while (g_unwind_fn_state.load(std::memory_order_acquire) != 2) {
+            YieldProcessor();
+        }
+    }
+    return g_unwind_api;
+}
+
 bool RegisterGrowableUnwindTable(WxDualMap& region, size_t code_offset, size_t code_size) noexcept {
     if (!region.rx_base || !region.rw_base || region.size < 32u || region.size > 0x7FFFFFFFu) {
         return false;
@@ -395,8 +391,8 @@ bool RegisterGrowableUnwindTable(WxDualMap& region, size_t code_offset, size_t c
     if (region.unwind_table != nullptr) {
         return true;
     }
-    EnsureUnwindApisResolved();
-    if (!g_pRtlAddGrowableFunctionTable) return false;
+    const auto& gft = GetGrowableFunctionTableApi();
+    if (!gft.add_table) return false;
 
     size_t eff_size = code_size;
     if (eff_size == 0u) {
@@ -425,7 +421,7 @@ bool RegisterGrowableUnwindTable(WxDualMap& region, size_t code_offset, size_t c
     region.unwind_entry.UnwindData   = static_cast<DWORD>(unwind_rva);
 
     void* table = nullptr;
-    const DWORD status = g_pRtlAddGrowableFunctionTable(
+    const DWORD status = gft.add_table(
         &table,
         &region.unwind_entry,
         1u,
@@ -443,9 +439,9 @@ bool RegisterGrowableUnwindTable(WxDualMap& region, size_t code_offset, size_t c
 void UnregisterGrowableUnwindTable(WxDualMap& region, bool process_terminating) noexcept {
     if (!region.unwind_table) return;
     if (!process_terminating) {
-        EnsureUnwindApisResolved();
-        if (g_pRtlDeleteGrowableFunctionTable) {
-            g_pRtlDeleteGrowableFunctionTable(region.unwind_table);
+        const auto& gft = GetGrowableFunctionTableApi();
+        if (gft.delete_table) {
+            gft.delete_table(region.unwind_table);
         }
     }
     region.unwind_table = nullptr;
