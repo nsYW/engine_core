@@ -87,12 +87,44 @@ struct ScopedAtomicOwnerGuard {
     ScopedAtomicOwnerGuard& operator=(const ScopedAtomicOwnerGuard&) = delete;
 };
 
-thread_local uint32_t t_worker_idx = 0u;
+// Dynamic Win32 TLS slot (zero static PE .tls directory, zero __dyn_tls_init / _Init_thread_header).
+std::atomic<int> g_worker_idx_tls_state{0};
+DWORD            g_worker_idx_tls = TLS_OUT_OF_INDEXES;
+
+inline DWORD EnsureWorkerIdxTlsSlot() noexcept {
+    const int st = g_worker_idx_tls_state.load(std::memory_order_acquire);
+    if (st == 2) return g_worker_idx_tls;
+    int exp = 0;
+    if (g_worker_idx_tls_state.compare_exchange_strong(exp, 1, std::memory_order_acq_rel)) {
+        g_worker_idx_tls = TlsAlloc();
+        g_worker_idx_tls_state.store(2, std::memory_order_release);
+    } else {
+        while (g_worker_idx_tls_state.load(std::memory_order_acquire) != 2) {
+            YieldProcessor();
+        }
+    }
+    return g_worker_idx_tls;
+}
+
+inline uint32_t GetWorkerIdxTls() noexcept {
+    if (g_worker_idx_tls_state.load(std::memory_order_acquire) != 2 ||
+        g_worker_idx_tls == TLS_OUT_OF_INDEXES) {
+        return 0u;
+    }
+    return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(TlsGetValue(g_worker_idx_tls)));
+}
+
+inline void SetWorkerIdxTls(uint32_t idx) noexcept {
+    const DWORD slot = EnsureWorkerIdxTlsSlot();
+    if (slot != TLS_OUT_OF_INDEXES) {
+        TlsSetValue(slot, reinterpret_cast<LPVOID>(static_cast<uintptr_t>(idx)));
+    }
+}
 
 struct ScopedWorkerIdxGuard {
     uint32_t prev;
-    explicit ScopedWorkerIdxGuard(uint32_t idx) noexcept : prev(t_worker_idx) { t_worker_idx = idx; }
-    ~ScopedWorkerIdxGuard() noexcept { t_worker_idx = prev; }
+    explicit ScopedWorkerIdxGuard(uint32_t idx) noexcept : prev(GetWorkerIdxTls()) { SetWorkerIdxTls(idx); }
+    ~ScopedWorkerIdxGuard() noexcept { SetWorkerIdxTls(prev); }
     ScopedWorkerIdxGuard(const ScopedWorkerIdxGuard&) = delete;
     ScopedWorkerIdxGuard& operator=(const ScopedWorkerIdxGuard&) = delete;
 };
@@ -426,7 +458,7 @@ void DeterministicPool::RunDynamicSlice(uint32_t shard_idx) {
 }
 
 uint32_t DeterministicPool::CurrentWorkerIndex() noexcept {
-    return t_worker_idx;
+    return GetWorkerIdxTls();
 }
 
 unsigned long __stdcall DeterministicPool::WorkerThreadEntry(void* param) {
@@ -438,7 +470,7 @@ unsigned long __stdcall DeterministicPool::WorkerThreadEntry(void* param) {
 }
 
 void DeterministicPool::WorkerLoop(uint32_t worker_idx) {
-    t_worker_idx = worker_idx;
+    SetWorkerIdxTls(worker_idx);
     eng::os::SteerSimThreadToPerfCores(cfg_.hard_pin_perf_cores);
     eng::fpu::EnsureDeterministicMxcsr();
 
@@ -510,7 +542,7 @@ void DeterministicPool::WorkerLoop(uint32_t worker_idx) {
         }
         state_.done_cnt.fetch_add(1u, std::memory_order_release);
     }
-    t_worker_idx = 0u;
+    SetWorkerIdxTls(0u);
 }
 
 void DeterministicPool::EnsureStarted() {
