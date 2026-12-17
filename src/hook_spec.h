@@ -21,7 +21,8 @@ struct VTableHookSpec {
 
 template <typename Fn>
 inline bool InstallNear5Typed(uintptr_t module_base, const HookSpec& spec, Fn detour, Fn* orig_out) {
-    if (!module_base || spec.rva == 0 || spec.near_len < 5) return false;
+    if (!module_base || spec.rva == 0 || spec.near_len < 5 ||
+        spec.len > sizeof(spec.prologue) || spec.near_len > spec.len) return false;
     return perf_hook::InstallHookNear5(
         spec.name, module_base + spec.rva, spec.prologue, spec.len, spec.near_len,
         reinterpret_cast<void*>(detour), reinterpret_cast<void**>(orig_out));

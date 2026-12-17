@@ -54,10 +54,13 @@ constexpr unsigned char kLeafWrapperUnwindInfo[20] = {
 
 using FnVirtualAlloc2 = PVOID(WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);
 using FnNtQuerySystemInfo = NTSTATUS(NTAPI*)(SYSTEM_INFORMATION_CLASS, PVOID, ULONG, PULONG);
+using FnRtlDllShutdownInProgress = BOOLEAN(NTAPI*)();
 
-std::atomic<int>    g_os_api_state{0};
-FnVirtualAlloc2     g_pVirtualAlloc2     = nullptr;
-FnNtQuerySystemInfo g_pNtQuerySystemInfo = nullptr;
+std::atomic<int>                        g_os_api_state{0};
+FnVirtualAlloc2                         g_pVirtualAlloc2     = nullptr;
+FnNtQuerySystemInfo                     g_pNtQuerySystemInfo = nullptr;
+std::atomic<FnRtlDllShutdownInProgress> g_pRtlDllShutdownInProgress{nullptr};
+std::atomic<int>                        g_cx16_state{0};
 
 void EnsureOsApisResolved() noexcept {
     if (g_os_api_state.load(std::memory_order_acquire) == 2) return;
@@ -71,7 +74,13 @@ void EnsureOsApisResolved() noexcept {
         if (nt) {
             g_pNtQuerySystemInfo = reinterpret_cast<FnNtQuerySystemInfo>(
                 GetProcAddress(nt, "NtQuerySystemInformation"));
+            g_pRtlDllShutdownInProgress.store(
+                reinterpret_cast<FnRtlDllShutdownInProgress>(GetProcAddress(nt, "RtlDllShutdownInProgress")),
+                std::memory_order_release);
         }
+        g_cx16_state.store(
+            (IsProcessorFeaturePresent(PF_COMPARE_EXCHANGE128) != FALSE) ? 2 : 1,
+            std::memory_order_relaxed);
         (void)eng::mem::GetGrowableFunctionTableApi();
         eng::mem::WxDualMap warm_dummy{};
         (void)eng::mem::AllocNearWxDualMap(0u, 0u, warm_dummy, true);
@@ -81,6 +90,77 @@ void EnsureOsApisResolved() noexcept {
             YieldProcessor();
         }
     }
+}
+
+bool HasCmpXchg16b() noexcept {
+    int st = g_cx16_state.load(std::memory_order_relaxed);
+    if (st == 0) {
+        st = (IsProcessorFeaturePresent(PF_COMPARE_EXCHANGE128) != FALSE) ? 2 : 1;
+        g_cx16_state.store(st, std::memory_order_relaxed);
+    }
+    return st == 2;
+}
+
+bool IsProcessShuttingDownSafe() noexcept {
+    FnRtlDllShutdownInProgress fn = g_pRtlDllShutdownInProgress.load(std::memory_order_acquire);
+    if (!fn) {
+        HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+        if (nt) {
+            fn = reinterpret_cast<FnRtlDllShutdownInProgress>(
+                GetProcAddress(nt, "RtlDllShutdownInProgress"));
+            g_pRtlDllShutdownInProgress.store(fn, std::memory_order_release);
+        }
+    }
+    return fn && (fn() != 0);
+}
+
+bool IsCurrentThreadHoldingLoaderLockSafe() noexcept {
+    __try {
+        const uintptr_t peb = static_cast<uintptr_t>(__readgsqword(0x60u));
+        if (!peb) return false;
+        const auto* cs = *reinterpret_cast<RTL_CRITICAL_SECTION* const*>(peb + 0x110u);
+        if (!cs) return false;
+        const HANDLE self_tid = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(GetCurrentThreadId()));
+        return cs->OwningThread == self_tid && cs->RecursionCount > 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool SafeCompareExchangePtr(void* addr, void* exchange, void* comparand, void*& out_prev) noexcept {
+    out_prev = nullptr;
+    if (!addr) return false;
+    __try {
+        out_prev = InterlockedCompareExchangePointer(
+            reinterpret_cast<void* volatile*>(addr), exchange, comparand);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_prev = nullptr;
+        return false;
+    }
+}
+
+bool PageHasExecuteProt(uintptr_t addr) noexcept {
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof(mbi)) == 0u) {
+        return false;
+    }
+    const DWORD p = mbi.Protect & 0xFFu;
+    return p == PAGE_EXECUTE ||
+           p == PAGE_EXECUTE_READ ||
+           p == PAGE_EXECUTE_READWRITE ||
+           p == PAGE_EXECUTE_WRITECOPY;
+}
+
+DWORD SelectWritableProtPreservingExec(uintptr_t addr, size_t len) noexcept {
+    if (PageHasExecuteProt(addr)) return PAGE_EXECUTE_READWRITE;
+    if (len > 1u) {
+        const uintptr_t end_addr = addr + len - 1u;
+        if ((end_addr >> 12) != (addr >> 12) && PageHasExecuteProt(end_addr)) {
+            return PAGE_EXECUTE_READWRITE;
+        }
+    }
+    return PAGE_READWRITE;
 }
 
 // Direct kernel VirtualAlloc RAII scratch buffer (zero CRT heap / RtlpHeapLock contact).
@@ -272,7 +352,7 @@ struct SuspendedThreads {
         return true;
     }
 
-    bool SuspendOthers(uintptr_t patch_start, size_t patch_len) {
+    bool StabilizeSuspendedThreads() {
         EnsureOsApisResolved();
         const FnNtQuerySystemInfo fn_qsi = g_pNtQuerySystemInfo;
         if (!fn_qsi) return false;
@@ -311,7 +391,6 @@ struct SuspendedThreads {
                 }
             }
             if (!queried) {
-                ResumeAll();
                 return false;
             }
 
@@ -385,16 +464,22 @@ struct SuspendedThreads {
             }
 
             if (!found_proc || !ok) {
-                ResumeAll();
                 return false;
             }
             if (newly_suspended == 0u) {
                 break;
             }
         }
+        return true;
+    }
 
+    bool SuspendOthers(uintptr_t patch_start, size_t patch_len) {
+        if (!StabilizeSuspendedThreads()) {
+            ResumeAll();
+            return false;
+        }
         if (patch_start != 0 && patch_len > 0) {
-            if (!EnsureRipNotInRange(patch_start, patch_len)) {
+            if (!EnsureRipNotInRange(patch_start, patch_len, true)) {
                 ResumeAll();
                 return false;
             }
@@ -402,48 +487,57 @@ struct SuspendedThreads {
         return true;
     }
 
-    bool EnsureRipNotInRange(uintptr_t patch_start, size_t patch_len) {
+    bool EnsureRipNotInRange(uintptr_t patch_start, size_t patch_len, bool allow_resume = true) {
         if (patch_start == 0 || patch_len == 0) return true;
-        for (size_t i = 0; i < count; ++i) {
-            HANDLE h = handles[i];
-            if (!h) continue;
-            bool clear = false;
-            for (int retry = 0; retry < 16; ++retry) {
-                CONTEXT ctx{};
-                ctx.ContextFlags = CONTEXT_CONTROL;
-                if (!GetThreadContext(h, &ctx)) {
-                    // Fail-closed: only treat as clear if the thread is confirmed dead/exited.
-                    DWORD exit_code = 0;
-                    if (GetExitCodeThread(h, &exit_code) && exit_code != STILL_ACTIVE) {
-                        CloseHandle(h);
-                        handles[i] = nullptr;
-                        clear = true;
-                        break;
-                    }
-                    return false;
-                }
-                if (ctx.Rip >= patch_start && ctx.Rip < patch_start + patch_len) {
-                    ResumeThread(h);
-                    Sleep(0);
-                    if (SuspendThread(h) == static_cast<DWORD>(-1)) {
+        for (int round = 0; round < 3; ++round) {
+            bool any_resumed = false;
+            for (size_t i = 0; i < count; ++i) {
+                HANDLE h = handles[i];
+                if (!h) continue;
+                bool clear = false;
+                for (int retry = 0; retry < 16; ++retry) {
+                    CONTEXT ctx{};
+                    ctx.ContextFlags = CONTEXT_CONTROL;
+                    if (!GetThreadContext(h, &ctx)) {
+                        // Fail-closed: only treat as clear if the thread is confirmed dead/exited.
                         DWORD exit_code = 0;
-                        const bool exited = (GetExitCodeThread(h, &exit_code) && exit_code != STILL_ACTIVE);
-                        CloseHandle(h);
-                        handles[i] = nullptr;
-                        if (exited) {
+                        if (GetExitCodeThread(h, &exit_code) && exit_code != STILL_ACTIVE) {
+                            CloseHandle(h);
+                            handles[i] = nullptr;
+                            tids[i]    = 0u;
                             clear = true;
                             break;
                         }
                         return false;
                     }
-                } else {
-                    clear = true;
-                    break;
+                    if (ctx.Rip >= patch_start && (ctx.Rip - patch_start) < patch_len) {
+                        if (!allow_resume) return false;
+                        any_resumed = true;
+                        ResumeThread(h);
+                        Sleep(0);
+                        if (SuspendThread(h) == static_cast<DWORD>(-1)) {
+                            DWORD exit_code = 0;
+                            const bool exited = (GetExitCodeThread(h, &exit_code) && exit_code != STILL_ACTIVE);
+                            CloseHandle(h);
+                            handles[i] = nullptr;
+                            tids[i]    = 0u;
+                            if (exited) {
+                                clear = true;
+                                break;
+                            }
+                            return false;
+                        }
+                    } else {
+                        clear = true;
+                        break;
+                    }
                 }
+                if (!clear) return false;
             }
-            if (!clear) return false;
+            if (!any_resumed) return true;
+            if (!StabilizeSuspendedThreads()) return false;
         }
-        return true;
+        return false;
     }
 
     void ResumeAll() {
@@ -476,7 +570,8 @@ struct SuspendedThreads {
     }
 };
 
-uint32_t         g_batch_depth = 0;
+uint32_t         g_batch_depth      = 0;
+bool             g_batch_has_writes = false;
 SuspendedThreads g_batch_guard;
 
 inline bool InHookBatchLocked() noexcept {
@@ -580,6 +675,7 @@ bool EnsureChunkWritable(PoolChunk& c, bool threads_suspended) {
     DWORD old_prot = 0;
     if (!VirtualProtect(c.rx_base, c.size, prot, &old_prot)) return false;
     c.is_rx = false;
+    if (InHookBatchLocked()) g_batch_has_writes = true;
     return true;
 }
 
@@ -839,7 +935,32 @@ bool AllocDualCodeInternal(uintptr_t anchor_addr,
         }
     }
 
-    PoolChunk* created = AddDualPoolChunk(anchor_addr, allow_far_fallback, threads_suspended, false);
+    PoolChunk* created = (anchor_addr != 0)
+        ? AddDualPoolChunk(anchor_addr, false, threads_suspended, false)
+        : nullptr;
+    if (!created && allow_far_fallback) {
+        for (int pass = 0; pass < 2; ++pass) {
+            for (size_t i = 0; i < g_chunk_count; ++i) {
+                PoolChunk& c = g_chunks[i];
+                if (c.is_leaf_wrapper) continue;
+                if ((pass == 0) != c.is_wx_dual) continue;
+                size_t aligned = (c.used + 15) & ~size_t(15);
+                if (aligned + bytes > c.size) continue;
+                if (!EnsureChunkWritable(c, threads_suspended)) return false;
+                c.used = aligned + bytes;
+                if (c.is_wx_dual) c.dirty_icache = true;
+                out_rw = c.rw_base + aligned;
+                out_rx = c.rx_base + aligned;
+                if (out_is_near) {
+                    *out_is_near = (anchor_addr == 0)
+                        ? c.is_near
+                        : FitsRel32(anchor_addr + 5, reinterpret_cast<uintptr_t>(out_rx));
+                }
+                return true;
+            }
+        }
+        created = AddDualPoolChunk(0u, true, threads_suspended, false);
+    }
     if (!created) return false;
     size_t aligned = (created->used + 15) & ~size_t(15);
     if (aligned + bytes > created->size) return false;
@@ -890,6 +1011,18 @@ bool RelocatePrologueToTrampoline(uintptr_t target_addr,
         }
 
         if (ins.has_rip_rel) {
+            if (ins.is_branch_or_call) {
+                if (ins.modrm_off >= ins.len || orig_bytes[src_pos + ins.opcode_off] != 0xFFu) {
+                    return false;
+                }
+                const uint8_t reg = static_cast<uint8_t>((orig_bytes[src_pos + ins.modrm_off] >> 3) & 7u);
+                if (reg == 3u || reg == 5u) return false;
+                if (reg == 2u) {
+                    if ((src_pos + ins.len) < patch_len) return false;
+                } else if (reg != 4u) {
+                    return false;
+                }
+            }
             if (ins.disp_size != 4 || dst_pos + ins.len + 14 > tramp_cap) return false;
             const int64_t orig_tgt = static_cast<int64_t>(target_addr + src_pos + ins.len) +
                                      static_cast<int64_t>(ins.disp32);
@@ -966,7 +1099,7 @@ void WritePatchedBytes(unsigned char* target, const unsigned char* patch, size_t
                 break;
             }
         }
-    } else if (len <= 16u && ((addr & 0x0Fu) + len) <= 16u) {
+    } else if (len <= 16u && ((addr & 0x0Fu) + len) <= 16u && HasCmpXchg16b()) {
         // Atomic 16-byte LOCK CMPXCHG16B covering aligned 16B slot (same page as target).
         const uintptr_t base16 = addr & ~uintptr_t(0x0Fu);
         const size_t    off16  = static_cast<size_t>(addr - base16);
@@ -994,11 +1127,13 @@ void WritePatchedBytes(unsigned char* target, const unsigned char* patch, size_t
 bool RestoreRecord(HookRecord& rec) {
     if (!rec.active) return false;
     if (rec.kind == HookKind::VTableAtomic || rec.kind == HookKind::PtrSlot) {
+        const DWORD rw_prot = SelectWritableProtPreservingExec(rec.target_addr, sizeof(void*));
         DWORD old_prot = 0;
-        if (!VirtualProtect(reinterpret_cast<void*>(rec.target_addr), sizeof(void*), PAGE_READWRITE, &old_prot)) {
+        if (!VirtualProtect(reinterpret_cast<void*>(rec.target_addr), sizeof(void*), rw_prot, &old_prot)) {
             return false;
         }
         InterlockedExchangePointer(reinterpret_cast<void* volatile*>(rec.target_addr), rec.trampoline);
+        if (InHookBatchLocked()) g_batch_has_writes = true;
         DWORD tmp = 0;
         VirtualProtect(reinterpret_cast<void*>(rec.target_addr), sizeof(void*), old_prot, &tmp);
         rec.active = false;
@@ -1011,9 +1146,9 @@ bool RestoreRecord(HookRecord& rec) {
             if (!local_guard.SuspendOthers(rec.target_addr, rec.patch_len)) {
                 return false;
             }
-            rip_safe = local_guard.EnsureRipNotInRange(rec.target_addr, rec.patch_len);
+            rip_safe = local_guard.EnsureRipNotInRange(rec.target_addr, rec.patch_len, true);
         } else {
-            rip_safe = g_batch_guard.EnsureRipNotInRange(rec.target_addr, rec.patch_len);
+            rip_safe = g_batch_guard.EnsureRipNotInRange(rec.target_addr, rec.patch_len, !g_batch_has_writes);
         }
         if (!rip_safe) {
             return false;
@@ -1023,6 +1158,7 @@ bool RestoreRecord(HookRecord& rec) {
             return false;
         }
         WritePatchedBytes(target, rec.orig_bytes, rec.patch_len);
+        if (InHookBatchLocked()) g_batch_has_writes = true;
         DWORD tmp = 0;
         VirtualProtect(target, rec.patch_len, old_prot, &tmp);
         FlushInstructionCache(GetCurrentProcess(), target, rec.patch_len);
@@ -1189,6 +1325,12 @@ bool HasPrologueCallTear(const uint8_t* patch_bytes, size_t patch_len) noexcept 
         if (ins.is_direct_call_rel32) {
             if (off == 0u && patch_len > 5u) return true;
             if (off + ins.len < patch_len) return true;
+        } else if (ins.has_rip_rel && ins.is_branch_or_call) {
+            if (ins.modrm_off >= ins.len || patch_bytes[off + ins.opcode_off] != 0xFFu) return true;
+            const uint8_t reg = static_cast<uint8_t>((patch_bytes[off + ins.modrm_off] >> 3) & 7u);
+            if (reg == 3u || reg == 5u) return true;
+            if (reg == 2u && (off + ins.len) < patch_len) return true;
+            if (reg != 2u && reg != 4u) return true;
         }
         off += ins.len;
     }
@@ -1490,10 +1632,10 @@ bool InstallInlineAutoInternal(const char* name,
     {
         SuspendedThreads local_guard;
         if (in_batch) {
-            if (!g_batch_guard.EnsureRipNotInRange(patch_addr, max_possible_len)) return false;
+            if (!g_batch_guard.EnsureRipNotInRange(patch_addr, max_possible_len, !g_batch_has_writes)) return false;
         } else {
             if (!local_guard.SuspendOthers(patch_addr, max_possible_len)) return false;
-            if (!local_guard.EnsureRipNotInRange(patch_addr, max_possible_len)) return false;
+            if (!local_guard.EnsureRipNotInRange(patch_addr, max_possible_len, true)) return false;
         }
 
         // +4 for leading ENDBR64 in trampoline + 32 slack
@@ -1572,6 +1714,7 @@ bool InstallInlineAutoInternal(const char* name,
             for (size_t i = 14; i < actual_len; ++i) patch[i] = 0x90;
         }
         WritePatchedBytes(target, patch, actual_len);
+        if (in_batch) g_batch_has_writes = true;
 
         DWORD tmp = 0;
         VirtualProtect(target, actual_len, old_prot, &tmp);
@@ -1674,6 +1817,7 @@ void BeginHookBatch() {
     }
     if (g_batch_guard.SuspendOthers(0, 0)) {
         g_batch_depth = 1u;
+        g_batch_has_writes = false;
     }
 }
 
@@ -1681,6 +1825,7 @@ void EndHookBatch() {
     RegistryLockGuard lock;
     if (g_batch_depth == 0u) return;
     if (--g_batch_depth > 0u) return;
+    g_batch_has_writes = false;
     SealNearPoolLocked();
     g_batch_guard.ResumeAll();
     RegisterPendingUnwindTablesLocked();
@@ -1724,10 +1869,16 @@ bool InstallRawNear5Jump(const char* name,
     {
         SuspendedThreads local_guard;
         if (in_batch) {
-            if (!g_batch_guard.EnsureRipNotInRange(patch_addr, patch_len)) return false;
+            if (!g_batch_guard.EnsureRipNotInRange(patch_addr, patch_len, !g_batch_has_writes)) return false;
         } else {
             if (!local_guard.SuspendOthers(patch_addr, patch_len)) return false;
-            if (!local_guard.EnsureRipNotInRange(patch_addr, patch_len)) return false;
+            if (!local_guard.EnsureRipNotInRange(patch_addr, patch_len, true)) return false;
+        }
+
+        unsigned char verify_bytes[32]{};
+        if (!SafeReadBytes(target_addr, verify_bytes, len) ||
+            memcmp(verify_bytes, expected, len) != 0) {
+            return false;
         }
 
         DWORD old_prot = 0;
@@ -1737,6 +1888,7 @@ bool InstallRawNear5Jump(const char* name,
         WriteRel32Jmp(patch, patch_addr, reinterpret_cast<uintptr_t>(stub_target));
         for (size_t i = 5; i < patch_len; ++i) patch[i] = 0x90;
         WritePatchedBytes(target, patch, patch_len);
+        if (in_batch) g_batch_has_writes = true;
 
         DWORD tmp = 0;
         VirtualProtect(target, patch_len, old_prot, &tmp);
@@ -1790,21 +1942,40 @@ bool InstallPtrSlotPatch(const char* name,
         return false;
     }
 
-    if (out_orig) *out_orig = cur;
-    MemoryBarrier();
-
+    const DWORD rw_prot = SelectWritableProtPreservingExec(slot_addr, sizeof(void*));
     DWORD old_prot = 0;
-    if (!VirtualProtect(reinterpret_cast<void*>(slot_addr), sizeof(void*), PAGE_READWRITE, &old_prot)) {
+    if (!VirtualProtect(reinterpret_cast<void*>(slot_addr), sizeof(void*), rw_prot, &old_prot)) {
         if (out_orig) *out_orig = nullptr;
         return false;
     }
 
     auto* slot = reinterpret_cast<void* volatile*>(slot_addr);
-    void* prev = InterlockedExchangePointer(slot, new_ptr);
-    if (out_orig && prev != cur) *out_orig = prev;
+    void* prev = cur;
+    bool swapped = false;
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        if (expected_ptr != 0) {
+            if (reinterpret_cast<uintptr_t>(cur) != expected_ptr) break;
+        } else if (!cur) {
+            break;
+        }
+        if (out_orig) *out_orig = cur;
+        MemoryBarrier();
+        prev = InterlockedCompareExchangePointer(slot, new_ptr, cur);
+        if (prev == cur) {
+            swapped = true;
+            break;
+        }
+        cur = prev;
+    }
 
     DWORD tmp = 0;
     VirtualProtect(reinterpret_cast<void*>(slot_addr), sizeof(void*), old_prot, &tmp);
+
+    if (!swapped) {
+        if (out_orig) *out_orig = nullptr;
+        return false;
+    }
+    if (InHookBatchLocked()) g_batch_has_writes = true;
 
     HookRecord& rec = AllocHookRecordLocked(slot_addr);
     rec.name             = name;
@@ -1823,8 +1994,9 @@ bool SwapPtrSlotLocked(uintptr_t slot_addr,
                        void** out_prev) noexcept {
     if (!slot_addr || !new_ptr) return false;
     RegistryLockGuard lock;
+    const DWORD rw_prot = SelectWritableProtPreservingExec(slot_addr, sizeof(void*));
     DWORD old_prot = 0;
-    if (!VirtualProtect(reinterpret_cast<void*>(slot_addr), sizeof(void*), PAGE_READWRITE, &old_prot)) {
+    if (!VirtualProtect(reinterpret_cast<void*>(slot_addr), sizeof(void*), rw_prot, &old_prot)) {
         return false;
     }
     auto* slot = reinterpret_cast<void* volatile*>(slot_addr);
@@ -1837,6 +2009,7 @@ bool SwapPtrSlotLocked(uintptr_t slot_addr,
         prev = InterlockedExchangePointer(slot, new_ptr);
         swapped = true;
     }
+    if (swapped && InHookBatchLocked()) g_batch_has_writes = true;
     DWORD tmp = 0;
     VirtualProtect(reinterpret_cast<void*>(slot_addr), sizeof(void*), old_prot, &tmp);
     if (out_prev) *out_prev = prev;
@@ -1865,6 +2038,15 @@ bool InstallVTableHookMulti(const char* name,
                             void** out_orig) {
     if (!slot_addrs || slot_count == 0 || !detour_fn || !out_orig) return false;
     RegistryLockGuard lock;
+    if (slot_count > kMaxHooks || g_hook_count > kMaxHooks - slot_count) return false;
+    for (size_t i = 0; i < slot_count; ++i) {
+        if (!slot_addrs[i]) return false;
+        for (size_t j = i + 1; j < slot_count; ++j) {
+            if (RangesOverlap(slot_addrs[i], sizeof(void*), slot_addrs[j], sizeof(void*))) {
+                return false;
+            }
+        }
+    }
     for (size_t i = 0; i < slot_count; ++i) {
         if (RejectIfOverlapsActiveLocked(name, slot_addrs[i], sizeof(void*))) return false;
     }
@@ -1874,6 +2056,7 @@ bool InstallVTableHookMulti(const char* name,
     *out_orig = reinterpret_cast<void*>(expected_fn);
     MemoryBarrier();
 
+    size_t patched = 0;
     bool all_ok = true;
     {
         PatchTransaction txn(false);
@@ -1883,14 +2066,17 @@ bool InstallVTableHookMulti(const char* name,
                 all_ok = false;
                 break;
             }
+            ++patched;
         }
         if (all_ok) {
             txn.Commit();
         }
     }
     if (!all_ok) {
-        MemoryBarrier();
-        *out_orig = nullptr;
+        if (patched == 0u) {
+            MemoryBarrier();
+            *out_orig = nullptr;
+        }
         return false;
     }
     return true;
@@ -1931,10 +2117,16 @@ bool InstallHookNear5(const char* name,
     {
         SuspendedThreads local_guard;
         if (in_batch) {
-            if (!g_batch_guard.EnsureRipNotInRange(patch_addr, actual_near_len)) return false;
+            if (!g_batch_guard.EnsureRipNotInRange(patch_addr, actual_near_len, !g_batch_has_writes)) return false;
         } else {
             if (!local_guard.SuspendOthers(patch_addr, actual_near_len)) return false;
-            if (!local_guard.EnsureRipNotInRange(patch_addr, actual_near_len)) return false;
+            if (!local_guard.EnsureRipNotInRange(patch_addr, actual_near_len, true)) return false;
+        }
+
+        unsigned char verify_bytes[32]{};
+        if (!SafeReadBytes(target_addr, verify_bytes, verify_len) ||
+            memcmp(verify_bytes, expected_full, verify_len) != 0) {
+            return false;
         }
 
         // +4 for leading ENDBR64 in trampoline + 32 slack; allow_far_fallback=false avoids leaking 64KB far chunks!
@@ -1976,6 +2168,7 @@ bool InstallHookNear5(const char* name,
         WriteRel32Jmp(patch, patch_addr, reinterpret_cast<uintptr_t>(relay_rx));
         for (size_t i = 5; i < actual_near_len; ++i) patch[i] = 0x90;
         WritePatchedBytes(target, patch, actual_near_len);
+        if (in_batch) g_batch_has_writes = true;
 
         DWORD tmp = 0;
         VirtualProtect(target, actual_near_len, old_prot, &tmp);
@@ -2023,11 +2216,18 @@ bool InstallCodeBytesPatch(const char* name,
     if (expected && memcmp(cur_bytes, expected, len) != 0) return false;
 
     SuspendedThreads local_guard;
-    if (InHookBatchLocked()) {
-        if (!g_batch_guard.EnsureRipNotInRange(target_addr, len)) return false;
+    const bool in_batch = InHookBatchLocked();
+    if (in_batch) {
+        if (!g_batch_guard.EnsureRipNotInRange(target_addr, len, !g_batch_has_writes)) return false;
     } else {
         if (!local_guard.SuspendOthers(target_addr, len)) return false;
-        if (!local_guard.EnsureRipNotInRange(target_addr, len)) return false;
+        if (!local_guard.EnsureRipNotInRange(target_addr, len, true)) return false;
+    }
+
+    unsigned char verify_bytes[32]{};
+    if (!SafeReadBytes(target_addr, verify_bytes, len) ||
+        memcmp(verify_bytes, cur_bytes, len) != 0) {
+        return false;
     }
 
     auto* target = reinterpret_cast<unsigned char*>(target_addr);
@@ -2035,6 +2235,7 @@ bool InstallCodeBytesPatch(const char* name,
     if (!VirtualProtect(target, len, PAGE_EXECUTE_READWRITE, &old_prot)) return false;
 
     WritePatchedBytes(target, patch_bytes, len);
+    if (in_batch) g_batch_has_writes = true;
 
     DWORD tmp = 0;
     VirtualProtect(target, len, old_prot, &tmp);
@@ -2233,6 +2434,7 @@ PatchTransaction::PatchTransaction(bool use_batch)
             use_batch_ = true;
         } else if (g_batch_guard.SuspendOthers(0, 0)) {
             g_batch_depth = 1u;
+            g_batch_has_writes = false;
             use_batch_ = true;
         } else {
             use_batch_ = false;
@@ -2275,6 +2477,7 @@ ShadowVTableHook::~ShadowVTableHook() noexcept {
 
 bool ShadowVTableHook::Attach(void* obj_instance, size_t slot_count) noexcept {
     if (attached_ || !obj_instance || slot_count == 0u || slot_count > 4096u) return false;
+    EnsureOsApisResolved();
 
     void** orig_vt = nullptr;
     if (!SafeReadBytes(reinterpret_cast<uintptr_t>(obj_instance), &orig_vt, sizeof(orig_vt)) || !orig_vt) {
@@ -2299,11 +2502,12 @@ bool ShadowVTableHook::Attach(void* obj_instance, size_t slot_count) noexcept {
     }
 
     void** new_vt = shadow_buf + 1;
-    void* prev = InterlockedCompareExchangePointer(
-        reinterpret_cast<void* volatile*>(obj_instance),
-        reinterpret_cast<void*>(new_vt),
-        reinterpret_cast<void*>(orig_vt));
-    if (prev != reinterpret_cast<void*>(orig_vt)) {
+    void* prev = nullptr;
+    if (!SafeCompareExchangePtr(obj_instance,
+                                reinterpret_cast<void*>(new_vt),
+                                reinterpret_cast<void*>(orig_vt),
+                                prev) ||
+        prev != reinterpret_cast<void*>(orig_vt)) {
         VirtualFree(mem, 0, MEM_RELEASE);
         return false;
     }
@@ -2338,15 +2542,21 @@ bool ShadowVTableHook::UnhookSlot(size_t slot_index) noexcept {
 void ShadowVTableHook::Detach(bool process_terminating) noexcept {
     if (!attached_) return;
     void** shadow_vt = shadow_alloc_ ? (shadow_alloc_ + 1) : nullptr;
-    bool safe_to_free = false;
+    const bool unsafe_env = process_terminating ||
+                            IsProcessShuttingDownSafe() ||
+                            IsCurrentThreadHoldingLoaderLockSafe();
+    bool restored = false;
     if (!process_terminating && instance_ && orig_vtable_ && shadow_vt) {
-        void* prev = InterlockedCompareExchangePointer(
-            reinterpret_cast<void* volatile*>(instance_),
-            reinterpret_cast<void*>(orig_vtable_),
-            reinterpret_cast<void*>(shadow_vt));
-        safe_to_free = (prev == reinterpret_cast<void*>(shadow_vt));
+        void* prev = nullptr;
+        if (SafeCompareExchangePtr(instance_,
+                                   reinterpret_cast<void*>(orig_vtable_),
+                                   reinterpret_cast<void*>(shadow_vt),
+                                   prev)) {
+            restored = (prev == reinterpret_cast<void*>(shadow_vt));
+        }
     }
-    if (safe_to_free && shadow_alloc_) {
+    if (restored && shadow_alloc_ && !unsafe_env) {
+        WaitForHooksQuiescent(20u);
         VirtualFree(shadow_alloc_, 0, MEM_RELEASE);
     }
     instance_     = nullptr;
@@ -2482,15 +2692,20 @@ uintptr_t EmitLtcgSafeLeafWrapper(uintptr_t target_detour, uintptr_t anchor_addr
     if (!chosen) {
         const bool allow_far = (anchor_addr == 0u);
         chosen = AddDualPoolChunk(anchor_addr, allow_far, in_batch, true);
-        if (!chosen || !chosen->rw_base || !chosen->rx_base || !chosen->leaf_rt_funcs) return 0u;
+        if (!chosen || !chosen->rw_base || !chosen->rx_base || !chosen->leaf_rt_funcs) {
+            if (!in_batch && chosen) SealNearPoolLocked();
+            return 0u;
+        }
     }
 
     const uint32_t slot_idx = chosen->leaf_rt_count;
     const size_t   slot_off = kLeafChunkUnwindResv + static_cast<size_t>(slot_idx) * kLeafWrapperStride;
     if (slot_idx >= chosen->leaf_rt_cap || slot_off + kLeafWrapperStride > chosen->size) {
+        if (!in_batch) SealNearPoolLocked();
         return 0u;
     }
     if (anchor_addr != 0u && !FitsRel32(anchor_addr + 5u, reinterpret_cast<uintptr_t>(chosen->rx_base + slot_off))) {
+        if (!in_batch) SealNearPoolLocked();
         return 0u;
     }
 
@@ -2556,6 +2771,7 @@ uintptr_t EmitLtcgSafeLeafWrapper(uintptr_t target_detour, uintptr_t anchor_addr
     rf.UnwindData   = 0u; // Shared 20-byte kLeafWrapperUnwindInfo at chunk offset 0
     MemoryBarrier();
 
+    const size_t prev_used = chosen->used;
     chosen->leaf_rt_count = slot_idx + 1u;
     chosen->used          = slot_off + kLeafWrapperStride;
     if (chosen->is_wx_dual) {
@@ -2563,7 +2779,12 @@ uintptr_t EmitLtcgSafeLeafWrapper(uintptr_t target_detour, uintptr_t anchor_addr
     }
 
     if (!in_batch) {
-        SealNearPoolLocked();
+        if (!SealNearPoolLocked()) {
+            chosen->leaf_rt_count = slot_idx;
+            chosen->used          = prev_used;
+            rf = {};
+            return 0u;
+        }
         RegisterPendingUnwindTablesLocked();
     }
 
@@ -2576,29 +2797,47 @@ uintptr_t ResolveIatSlotSafe(uintptr_t module_base,
     if (!module_base || !dll_name_ci || !func_name) return 0u;
     __try {
         const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(module_base);
-        if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0) return 0u;
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < static_cast<LONG>(sizeof(IMAGE_DOS_HEADER))) {
+            return 0u;
+        }
         const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(
             module_base + static_cast<size_t>(dos->e_lfanew));
         if (nt->Signature != IMAGE_NT_SIGNATURE ||
             nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
             return 0u;
         }
+        const uint32_t img_sz = nt->OptionalHeader.SizeOfImage;
+        if (img_sz == 0u || nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_IMPORT) {
+            return 0u;
+        }
         const auto& imp_dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-        if (!imp_dir.VirtualAddress || imp_dir.Size < sizeof(IMAGE_IMPORT_DESCRIPTOR)) return 0u;
+        if (!imp_dir.VirtualAddress || imp_dir.Size < sizeof(IMAGE_IMPORT_DESCRIPTOR) ||
+            imp_dir.VirtualAddress >= img_sz || imp_dir.Size > img_sz - imp_dir.VirtualAddress) {
+            return 0u;
+        }
 
         const auto* desc = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(
             module_base + imp_dir.VirtualAddress);
-        for (; desc->Name != 0u; ++desc) {
-            const char* mod_name = reinterpret_cast<const char*>(module_base + desc->Name);
+        const size_t max_descs = imp_dir.Size / sizeof(IMAGE_IMPORT_DESCRIPTOR);
+        for (size_t d = 0; d < max_descs && desc[d].Name != 0u; ++d) {
+            if (desc[d].Name >= img_sz) continue;
+            const char* mod_name = reinterpret_cast<const char*>(module_base + desc[d].Name);
             if (_stricmp(mod_name, dll_name_ci) != 0) continue;
-            const uint32_t oft_rva = desc->OriginalFirstThunk ? desc->OriginalFirstThunk : desc->FirstThunk;
-            if (!oft_rva || !desc->FirstThunk) continue;
-            const auto* oft = reinterpret_cast<const IMAGE_THUNK_DATA64*>(module_base + oft_rva);
-            const auto* ft  = reinterpret_cast<const IMAGE_THUNK_DATA64*>(module_base + desc->FirstThunk);
-            for (size_t i = 0; oft[i].u1.AddressOfData != 0u; ++i) {
+            if (!desc[d].OriginalFirstThunk || !desc[d].FirstThunk) continue;
+            if (desc[d].OriginalFirstThunk >= img_sz || desc[d].FirstThunk >= img_sz) continue;
+            const auto* oft = reinterpret_cast<const IMAGE_THUNK_DATA64*>(
+                module_base + desc[d].OriginalFirstThunk);
+            const auto* ft  = reinterpret_cast<const IMAGE_THUNK_DATA64*>(
+                module_base + desc[d].FirstThunk);
+            const size_t max_oft = (img_sz - desc[d].OriginalFirstThunk) / sizeof(IMAGE_THUNK_DATA64);
+            const size_t max_ft  = (img_sz - desc[d].FirstThunk) / sizeof(IMAGE_THUNK_DATA64);
+            const size_t max_thunks = (max_oft < max_ft) ? max_oft : max_ft;
+            for (size_t i = 0; i < max_thunks && oft[i].u1.AddressOfData != 0u; ++i) {
                 if (IMAGE_SNAP_BY_ORDINAL64(oft[i].u1.Ordinal)) continue;
+                const uint64_t name_rva = oft[i].u1.AddressOfData;
+                if (name_rva >= img_sz || img_sz - static_cast<uint32_t>(name_rva) <= sizeof(WORD)) continue;
                 const auto* ibn = reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(
-                    module_base + static_cast<size_t>(oft[i].u1.AddressOfData));
+                    module_base + static_cast<size_t>(name_rva));
                 if (strcmp(reinterpret_cast<const char*>(ibn->Name), func_name) == 0) {
                     return reinterpret_cast<uintptr_t>(&ft[i].u1.Function);
                 }
@@ -2616,15 +2855,24 @@ uintptr_t ResolveDelayIatSlotSafe(uintptr_t module_base,
     if (!module_base || !dll_name_ci || !func_name) return 0u;
     __try {
         const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(module_base);
-        if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0) return 0u;
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < static_cast<LONG>(sizeof(IMAGE_DOS_HEADER))) {
+            return 0u;
+        }
         const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(
             module_base + static_cast<size_t>(dos->e_lfanew));
         if (nt->Signature != IMAGE_NT_SIGNATURE ||
             nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
             return 0u;
         }
+        const uint32_t img_sz = nt->OptionalHeader.SizeOfImage;
+        if (img_sz == 0u || nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT) {
+            return 0u;
+        }
         const auto& dly_dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT];
-        if (!dly_dir.VirtualAddress || dly_dir.Size < sizeof(IMAGE_DELAYLOAD_DESCRIPTOR)) return 0u;
+        if (!dly_dir.VirtualAddress || dly_dir.Size < sizeof(IMAGE_DELAYLOAD_DESCRIPTOR) ||
+            dly_dir.VirtualAddress >= img_sz || dly_dir.Size > img_sz - dly_dir.VirtualAddress) {
+            return 0u;
+        }
 
         const auto* desc = reinterpret_cast<const IMAGE_DELAYLOAD_DESCRIPTOR*>(
             module_base + dly_dir.VirtualAddress);
@@ -2633,16 +2881,30 @@ uintptr_t ResolveDelayIatSlotSafe(uintptr_t module_base,
             const bool rva_based = (desc[d].Attributes.AllAttributes & 1u) != 0u;
             const uintptr_t base_off = rva_based ? module_base : 0u;
 
+            if (rva_based && desc[d].DllNameRVA >= img_sz) continue;
             const char* mod_name = reinterpret_cast<const char*>(base_off + desc[d].DllNameRVA);
             if (_stricmp(mod_name, dll_name_ci) != 0) continue;
 
             if (!desc[d].ImportNameTableRVA || !desc[d].ImportAddressTableRVA) continue;
+            if (rva_based && (desc[d].ImportNameTableRVA >= img_sz || desc[d].ImportAddressTableRVA >= img_sz)) {
+                continue;
+            }
             const auto* int_tab = reinterpret_cast<const IMAGE_THUNK_DATA64*>(base_off + desc[d].ImportNameTableRVA);
             const auto* iat_tab = reinterpret_cast<const IMAGE_THUNK_DATA64*>(base_off + desc[d].ImportAddressTableRVA);
-            for (size_t i = 0; int_tab[i].u1.AddressOfData != 0u; ++i) {
+            size_t max_thunks = static_cast<size_t>(-1);
+            if (rva_based) {
+                const size_t max_int = (img_sz - desc[d].ImportNameTableRVA) / sizeof(IMAGE_THUNK_DATA64);
+                const size_t max_iat = (img_sz - desc[d].ImportAddressTableRVA) / sizeof(IMAGE_THUNK_DATA64);
+                max_thunks = (max_int < max_iat) ? max_int : max_iat;
+            }
+            for (size_t i = 0; i < max_thunks && int_tab[i].u1.AddressOfData != 0u; ++i) {
                 if (IMAGE_SNAP_BY_ORDINAL64(int_tab[i].u1.Ordinal)) continue;
+                const uint64_t addr_data = int_tab[i].u1.AddressOfData;
+                if (rva_based && (addr_data >= img_sz || img_sz - static_cast<uint32_t>(addr_data) <= sizeof(WORD))) {
+                    continue;
+                }
                 const auto* ibn = reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(
-                    base_off + static_cast<size_t>(int_tab[i].u1.AddressOfData));
+                    base_off + static_cast<size_t>(addr_data));
                 if (strcmp(reinterpret_cast<const char*>(ibn->Name), func_name) == 0) {
                     return reinterpret_cast<uintptr_t>(&iat_tab[i].u1.Function);
                 }
