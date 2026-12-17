@@ -33,8 +33,13 @@ inline bool TryEnableLockMemoryPrivilege() noexcept {
 
     int expected = 0;
     if (!detail::g_lp_probe_state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+        uint32_t spins = 0u;
         while (detail::g_lp_probe_state.load(std::memory_order_acquire) != 2) {
-            YieldProcessor();
+            if (++spins < 64u) {
+                YieldProcessor();
+            } else {
+                SwitchToThread();
+            }
         }
         return detail::g_lp_ready.load(std::memory_order_relaxed);
     }
@@ -42,51 +47,24 @@ inline bool TryEnableLockMemoryPrivilege() noexcept {
     bool   ready  = false;
     size_t lp_min = 0u;
 
-    HMODULE advapi = GetModuleHandleW(L"advapi32.dll");
-    bool    loaded = false;
-    if (!advapi) {
-        advapi = LoadLibraryW(L"advapi32.dll");
-        loaded = (advapi != nullptr);
-    }
-
-    if (advapi) {
-        using FnOpenProcessToken      = BOOL(WINAPI*)(HANDLE, DWORD, PHANDLE);
-        using FnLookupPrivilegeValueW = BOOL(WINAPI*)(LPCWSTR, LPCWSTR, PLUID);
-        using FnAdjustTokenPrivileges = BOOL(WINAPI*)(HANDLE, BOOL, PTOKEN_PRIVILEGES, DWORD, PTOKEN_PRIVILEGES, PDWORD);
-
-        auto pOpenProcessToken      = reinterpret_cast<FnOpenProcessToken>(GetProcAddress(advapi, "OpenProcessToken"));
-        auto pLookupPrivilegeValueW = reinterpret_cast<FnLookupPrivilegeValueW>(GetProcAddress(advapi, "LookupPrivilegeValueW"));
-        auto pAdjustTokenPrivileges = reinterpret_cast<FnAdjustTokenPrivileges>(GetProcAddress(advapi, "AdjustTokenPrivileges"));
-
-        if (pOpenProcessToken && pLookupPrivilegeValueW && pAdjustTokenPrivileges) {
-            HANDLE token = nullptr;
-            if (pOpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token) && token) {
-                LUID luid{};
-                if (pLookupPrivilegeValueW(nullptr, L"SeLockMemoryPrivilege", &luid)) {
-                    TOKEN_PRIVILEGES tp{};
-                    tp.PrivilegeCount           = 1u;
-                    tp.Privileges[0].Luid       = luid;
-                    tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
-
-                    SetLastError(ERROR_SUCCESS);
-                    const BOOL  adj_ok  = pAdjustTokenPrivileges(token, FALSE, &tp, sizeof(tp), nullptr, nullptr);
-                    const DWORD adj_err = GetLastError();
-                    if (adj_ok && adj_err == ERROR_SUCCESS) {
-                        const size_t min_bytes = static_cast<size_t>(GetLargePageMinimum());
-                        constexpr size_t kMinLargePage = 2u * 1024u * 1024u;
-                        if (min_bytes >= kMinLargePage && detail::IsPowerOfTwoSize(min_bytes)) {
-                            ready  = true;
-                            lp_min = min_bytes;
-                        }
-                    }
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (ntdll) {
+        using FnRtlAdjustPrivilege = LONG(NTAPI*)(ULONG, BOOLEAN, BOOLEAN, PBOOLEAN);
+        auto pRtlAdjustPrivilege =
+            reinterpret_cast<FnRtlAdjustPrivilege>(GetProcAddress(ntdll, "RtlAdjustPrivilege"));
+        if (pRtlAdjustPrivilege) {
+            constexpr ULONG kSeLockMemoryPrivilege = 4u;
+            BOOLEAN was_enabled = 0;
+            const LONG status = pRtlAdjustPrivilege(kSeLockMemoryPrivilege, 1, 0, &was_enabled);
+            if (status == 0) {
+                const size_t min_bytes = static_cast<size_t>(GetLargePageMinimum());
+                constexpr size_t kMinLargePage = 2u * 1024u * 1024u;
+                if (min_bytes >= kMinLargePage && detail::IsPowerOfTwoSize(min_bytes)) {
+                    ready  = true;
+                    lp_min = min_bytes;
                 }
-                CloseHandle(token);
             }
         }
-    }
-
-    if (loaded) {
-        FreeLibrary(advapi);
     }
 
     detail::g_lp_min_bytes.store(lp_min, std::memory_order_relaxed);

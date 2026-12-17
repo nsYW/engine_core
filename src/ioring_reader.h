@@ -18,20 +18,27 @@ namespace detail {
 struct IoRingOpaque;
 using HIoRing = IoRingOpaque*;
 
-constexpr uint32_t kIoRingVersionInvalid = 0u;
-constexpr uint32_t kIoRingVersion1       = 1u;
-constexpr uint32_t kIoRingVersion3       = 300u;
+constexpr uint32_t kIoRingVersion1 = 1u;
+constexpr uint32_t kIoRingVersion3 = 300u;
 
 constexpr uint32_t kIoRingCreateRequiredNone = 0u;
 constexpr uint32_t kIoRingCreateAdvisoryNone = 0u;
 constexpr uint32_t kIoRingSqeFlagsNone       = 0u;
 
-constexpr uint32_t kIoRingRefRaw        = 0u;
-constexpr uint32_t kIoRingRefRegistered = 1u;
+constexpr uint32_t kIoRingRefRaw = 0u;
+
+constexpr HRESULT kHrNtEndOfFile = static_cast<HRESULT>(0xD0000011u);
 
 struct IoRingCreateFlags {
     uint32_t required;
     uint32_t advisory;
+};
+
+struct IoRingInfo {
+    uint32_t          io_ring_version;
+    IoRingCreateFlags flags;
+    uint32_t          submission_queue_size;
+    uint32_t          completion_queue_size;
 };
 
 struct IoRingHandleRef {
@@ -42,16 +49,11 @@ struct IoRingHandleRef {
     } handle;
 };
 
-struct IoRingRegisteredBuffer {
-    uint32_t buffer_index;
-    uint32_t offset;
-};
-
 struct IoRingBufferRef {
     uint32_t kind;
     union {
-        void*                  address;
-        IoRingRegisteredBuffer index_and_offset;
+        void*    address;
+        uint64_t raw;
     } buffer;
 };
 
@@ -68,6 +70,10 @@ using FnCreateIoRing = HRESULT(WINAPI*)(
     uint32_t completion_queue_size,
     HIoRing* out_handle);
 
+using FnGetIoRingInfo = HRESULT(WINAPI*)(
+    HIoRing io_ring,
+    IoRingInfo* info);
+
 using FnBuildIoRingReadFile = HRESULT(WINAPI*)(
     HIoRing io_ring,
     IoRingHandleRef file_ref,
@@ -76,6 +82,12 @@ using FnBuildIoRingReadFile = HRESULT(WINAPI*)(
     uint64_t file_offset,
     uintptr_t user_data,
     uint32_t sqe_flags);
+
+using FnBuildIoRingCancelRequest = HRESULT(WINAPI*)(
+    HIoRing io_ring,
+    IoRingHandleRef file,
+    uintptr_t op_to_cancel,
+    uintptr_t user_data);
 
 using FnSubmitIoRing = HRESULT(WINAPI*)(
     HIoRing io_ring,
@@ -90,14 +102,16 @@ using FnPopIoRingCompletion = HRESULT(WINAPI*)(
 using FnCloseIoRing = HRESULT(WINAPI*)(HIoRing io_ring);
 
 struct IoRingApi {
-    FnCreateIoRing        create_ring    = nullptr;
-    FnBuildIoRingReadFile build_read     = nullptr;
-    FnSubmitIoRing        submit_ring    = nullptr;
-    FnPopIoRingCompletion pop_completion = nullptr;
-    FnCloseIoRing         close_ring     = nullptr;
+    FnCreateIoRing             create_ring    = nullptr;
+    FnGetIoRingInfo            get_info       = nullptr;
+    FnBuildIoRingReadFile      build_read     = nullptr;
+    FnBuildIoRingCancelRequest build_cancel   = nullptr;
+    FnSubmitIoRing             submit_ring    = nullptr;
+    FnPopIoRingCompletion      pop_completion = nullptr;
+    FnCloseIoRing              close_ring     = nullptr;
 
     [[nodiscard]] bool Complete() const noexcept {
-        return create_ring && build_read && submit_ring && pop_completion && close_ring;
+        return create_ring && get_info && build_read && submit_ring && pop_completion && close_ring;
     }
 };
 
@@ -107,7 +121,9 @@ inline bool ResolveIoRingApi(IoRingApi& out) noexcept {
     if (!kb) return false;
 
     out.create_ring    = reinterpret_cast<FnCreateIoRing>(GetProcAddress(kb, "CreateIoRing"));
+    out.get_info       = reinterpret_cast<FnGetIoRingInfo>(GetProcAddress(kb, "GetIoRingInfo"));
     out.build_read     = reinterpret_cast<FnBuildIoRingReadFile>(GetProcAddress(kb, "BuildIoRingReadFile"));
+    out.build_cancel   = reinterpret_cast<FnBuildIoRingCancelRequest>(GetProcAddress(kb, "BuildIoRingCancelRequest"));
     out.submit_ring    = reinterpret_cast<FnSubmitIoRing>(GetProcAddress(kb, "SubmitIoRing"));
     out.pop_completion = reinterpret_cast<FnPopIoRingCompletion>(GetProcAddress(kb, "PopIoRingCompletion"));
     out.close_ring     = reinterpret_cast<FnCloseIoRing>(GetProcAddress(kb, "CloseIoRing"));
@@ -136,25 +152,29 @@ public:
     IoRingBatchReader(IoRingBatchReader&& other) noexcept
         : api_(other.api_),
           ring_(other.ring_),
+          fallback_event_(other.fallback_event_),
           queue_depth_(other.queue_depth_),
           using_ioring_(other.using_ioring_) {
-        other.api_          = {};
-        other.ring_         = nullptr;
-        other.queue_depth_  = 0u;
-        other.using_ioring_ = false;
+        other.api_            = {};
+        other.ring_           = nullptr;
+        other.fallback_event_ = nullptr;
+        other.queue_depth_    = 0u;
+        other.using_ioring_   = false;
     }
 
     IoRingBatchReader& operator=(IoRingBatchReader&& other) noexcept {
         if (this != &other) {
             Shutdown();
-            api_                = other.api_;
-            ring_               = other.ring_;
-            queue_depth_        = other.queue_depth_;
-            using_ioring_       = other.using_ioring_;
-            other.api_          = {};
-            other.ring_         = nullptr;
-            other.queue_depth_  = 0u;
-            other.using_ioring_ = false;
+            api_                  = other.api_;
+            ring_                 = other.ring_;
+            fallback_event_       = other.fallback_event_;
+            queue_depth_          = other.queue_depth_;
+            using_ioring_         = other.using_ioring_;
+            other.api_            = {};
+            other.ring_           = nullptr;
+            other.fallback_event_ = nullptr;
+            other.queue_depth_    = 0u;
+            other.using_ioring_   = false;
         }
         return *this;
     }
@@ -162,7 +182,7 @@ public:
     bool Init(uint32_t queue_depth = 64u, bool allow_ioring = true) noexcept {
         Shutdown();
 
-        const uint32_t depth = (queue_depth == 0u) ? 64u : queue_depth;
+        const uint32_t depth = (queue_depth < 2u) ? 64u : queue_depth;
         queue_depth_         = depth;
         using_ioring_        = false;
 
@@ -188,8 +208,26 @@ public:
         }
 
         if (SUCCEEDED(hr) && h) {
-            ring_         = h;
-            using_ioring_ = true;
+            detail::IoRingInfo info{};
+            if (SUCCEEDED(api_.get_info(h, &info))) {
+                const uint32_t actual_depth =
+                    (info.submission_queue_size < info.completion_queue_size)
+                        ? info.submission_queue_size
+                        : info.completion_queue_size;
+                if (actual_depth >= 2u) {
+                    ring_         = h;
+                    queue_depth_  = (depth < actual_depth) ? depth : actual_depth;
+                    using_ioring_ = true;
+                } else {
+                    (void)api_.close_ring(h);
+                    ring_         = nullptr;
+                    using_ioring_ = false;
+                }
+            } else {
+                (void)api_.close_ring(h);
+                ring_         = nullptr;
+                using_ioring_ = false;
+            }
         } else {
             ring_         = nullptr;
             using_ioring_ = false;
@@ -203,6 +241,10 @@ public:
         }
         ring_         = nullptr;
         using_ioring_ = false;
+        if (fallback_event_ != nullptr) {
+            CloseHandle(fallback_event_);
+            fallback_event_ = nullptr;
+        }
     }
 
     [[nodiscard]] bool IsUsingIoRing() const noexcept { return using_ioring_; }
@@ -280,18 +322,18 @@ public:
                 built_end = k + 1u;
             }
 
-            bool submit_failed = false;
+            bool     submit_failed = false;
+            uint32_t submitted     = 0u;
+            uint32_t drained       = 0u;
             if (queued > 0u) {
-                uint32_t      submitted = 0u;
                 const HRESULT submit_hr = api_.submit_ring(ring_, queued, INFINITE, &submitted);
                 if (SUCCEEDED(submit_hr)) {
-                    uint32_t drained = 0u;
                     while (drained < submitted) {
                         detail::IoRingCqe cqe{};
                         const HRESULT     pop_hr = api_.pop_completion(ring_, &cqe);
                         if (pop_hr == S_OK) {
                             ++drained;
-                            ApplyCqe(reqs, base, base + built_end, cqe);
+                            (void)ApplyCqe(reqs, base, base + built_end, cqe);
                         } else if (pop_hr == S_FALSE) {
                             const HRESULT wait_hr = api_.submit_ring(ring_, submitted - drained, INFINITE, nullptr);
                             if (FAILED(wait_hr)) {
@@ -308,14 +350,13 @@ public:
                     }
                 } else {
                     submit_failed = true;
-                    detail::IoRingCqe cqe{};
-                    while (api_.pop_completion(ring_, &cqe) == S_OK) {
-                        ApplyCqe(reqs, base, base + built_end, cqe);
-                    }
                 }
             }
 
             if (submit_failed) {
+                const uint32_t in_flight = (submitted > drained) ? (submitted - drained) : 0u;
+                CancelAndDrainBeforeShutdown(reqs, base, base + built_end, in_flight);
+                Shutdown();
                 for (size_t i = base; i < count; ++i) {
                     if (!reqs[i].ok) {
                         (void)ReadSingleFallback(reqs[i]);
@@ -345,24 +386,81 @@ public:
     }
 
 private:
-    static void ApplyCqe(ReadRequest* reqs,
+    static bool ApplyCqe(ReadRequest* reqs,
                          size_t range_begin,
                          size_t range_end,
                          const detail::IoRingCqe& cqe) noexcept {
         const size_t idx = static_cast<size_t>(cqe.user_data);
-        if (idx < range_begin || idx >= range_end) return;
+        if (idx < range_begin || idx >= range_end) return false;
 
         if (SUCCEEDED(cqe.result_code) ||
-            cqe.result_code == HRESULT_FROM_WIN32(ERROR_HANDLE_EOF)) {
+            cqe.result_code == HRESULT_FROM_WIN32(ERROR_HANDLE_EOF) ||
+            cqe.result_code == detail::kHrNtEndOfFile) {
             reqs[idx].bytes_read = static_cast<uint32_t>(cqe.information);
             reqs[idx].ok         = true;
         } else {
             reqs[idx].bytes_read = 0u;
             reqs[idx].ok         = false;
         }
+        return true;
     }
 
-    static bool ReadSingleFallback(ReadRequest& req) noexcept {
+    void CancelAndDrainBeforeShutdown(ReadRequest* reqs,
+                                      size_t range_begin,
+                                      size_t range_end,
+                                      uint32_t in_flight) noexcept {
+        if (!ring_ || !api_.pop_completion || !api_.submit_ring) return;
+
+        constexpr uintptr_t kCancelUserData = ~uintptr_t{0};
+        uint32_t remaining = in_flight;
+
+        detail::IoRingCqe cqe{};
+        while (api_.pop_completion(ring_, &cqe) == S_OK) {
+            if (ApplyCqe(reqs, range_begin, range_end, cqe) && remaining > 0u) {
+                --remaining;
+            }
+        }
+
+        uint32_t cancel_queued = 0u;
+        if (remaining > 0u && api_.build_cancel != nullptr) {
+            for (size_t i = range_begin; i < range_end; ++i) {
+                const ReadRequest& req = reqs[i];
+                if (req.ok || req.num_bytes == 0u ||
+                    req.file_handle == nullptr || req.file_handle == INVALID_HANDLE_VALUE) {
+                    continue;
+                }
+                detail::IoRingHandleRef href{};
+                href.kind          = detail::kIoRingRefRaw;
+                href.handle.handle = req.file_handle;
+                if (SUCCEEDED(api_.build_cancel(ring_, href, static_cast<uintptr_t>(i), kCancelUserData))) {
+                    ++cancel_queued;
+                }
+            }
+        }
+
+        uint32_t cancel_submitted = 0u;
+        if (cancel_queued > 0u) {
+            (void)api_.submit_ring(ring_, remaining + cancel_queued, 2000u, &cancel_submitted);
+        } else if (remaining > 0u) {
+            (void)api_.submit_ring(ring_, remaining, 2000u, nullptr);
+        }
+
+        uint32_t to_drain = remaining + cancel_submitted;
+        for (uint32_t pass = 0u; pass < 2u; ++pass) {
+            while (api_.pop_completion(ring_, &cqe) == S_OK) {
+                if (cqe.user_data != kCancelUserData) {
+                    (void)ApplyCqe(reqs, range_begin, range_end, cqe);
+                }
+                if (to_drain > 0u) {
+                    --to_drain;
+                }
+            }
+            if (to_drain == 0u) break;
+            if (FAILED(api_.submit_ring(ring_, to_drain, 2000u, nullptr))) break;
+        }
+    }
+
+    bool ReadSingleFallback(ReadRequest& req) noexcept {
         req.bytes_read = 0u;
         req.ok         = false;
 
@@ -375,9 +473,19 @@ private:
             return true;
         }
 
+        if (fallback_event_ == nullptr) {
+            fallback_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            if (fallback_event_ == nullptr) {
+                return false;
+            }
+        } else {
+            ResetEvent(fallback_event_);
+        }
+
         OVERLAPPED ov{};
         ov.Offset     = static_cast<DWORD>(req.offset & 0xFFFFFFFFull);
         ov.OffsetHigh = static_cast<DWORD>(req.offset >> 32u);
+        ov.hEvent     = fallback_event_;
 
         DWORD got = 0u;
         BOOL  ok  = ReadFile(req.file_handle, req.dst, req.num_bytes, &got, &ov);
@@ -403,9 +511,10 @@ private:
     }
 
     detail::IoRingApi api_{};
-    detail::HIoRing   ring_         = nullptr;
-    uint32_t          queue_depth_  = 0u;
-    bool              using_ioring_ = false;
+    detail::HIoRing   ring_           = nullptr;
+    HANDLE            fallback_event_ = nullptr;
+    uint32_t          queue_depth_    = 0u;
+    bool              using_ioring_   = false;
 };
 
 static_assert(alignof(IoRingBatchReader) <= 8u, "IoRingBatchReader alignment must not exceed 8");
