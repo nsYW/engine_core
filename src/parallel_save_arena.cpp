@@ -13,7 +13,7 @@ namespace eng::save::detail {
 
 namespace {
 
-std::atomic<int> g_qpc_freq_state{0}; // 0=uninit, 1=initing, 2=ready
+std::atomic<int> g_qpc_freq_state{0};
 int64_t          g_qpc_freq = 10000000LL;
 
 int64_t GetQpcFrequency() noexcept {
@@ -39,7 +39,7 @@ int64_t GetQpcFrequency() noexcept {
     return g_qpc_freq;
 }
 
-} // namespace
+}
 
 uint64_t QueryMonotonicMicros() noexcept {
     LARGE_INTEGER now{};
@@ -111,7 +111,6 @@ void DispatchBlocks(
         if (res != eng::par::DispatchResult::Busy) {
             return;
         }
-        // Pool is currently busy (e.g. nested dispatch): execute deterministically inline.
         for (uint32_t b = 0u; b < num_blocks; ++b) {
             if (cancel_flag && cancel_flag->load(std::memory_order_relaxed) != 0) break;
             run_block(ctx, b);
@@ -164,4 +163,4 @@ void DispatchBlocks(
     worker_loop();
 }
 
-} // namespace eng::save::detail
+}

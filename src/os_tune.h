@@ -36,17 +36,14 @@ struct WorkerCapRecommendation {
     uint32_t low_workers    = 0;
 };
 
-// Loader-Lock safe: detects topology/LargePages and disables Win11 EcoQoS without spawning threads.
 void InitOsTune();
 
 bool        IsDllShutdownInProgress() noexcept;
 bool        IsWineEnvironment() noexcept;
 const char* GetWineVersion() noexcept;
 
-// Dynamically resolves SetProcessInformation (Win7-safe) to disable EcoQoS/timer throttling and boost priority.
 bool DisableBackgroundTimerThrottleAndBoostPriority() noexcept;
 
-// Lazily requests SeLockMemoryPrivilege outside DllMain (avoids Loader-Lock RPC/sechost stalls).
 bool   EnsureLargePagesPrivilege();
 bool   CanUseLargePages();
 size_t GetLargePageMinBytes();
@@ -59,7 +56,6 @@ void SteerSimThreadToPerfCores(bool hard_pin_perf = true);
 
 void SteerBackgroundThreadToEfficiencyCores();
 
-// Cross-thread-handle soft CPU-Set steering across any Processor Group (never modifies thread priority).
 bool SteerThreadHandleToPerfCores(void* hThread, bool hard_pin_perf = false);
 bool SteerThreadHandleToEfficiencyCores(void* hThread);
 
@@ -67,12 +63,10 @@ uint64_t GetPerfAffinityMask();
 
 uint32_t GetRecommendedParForWorkers();
 
-// Topology-calibrated USL optimal worker solver; coherence_beta_override > 0 overrides calibrated beta.
 uint32_t ComputeUslOptimalWorkers(const CpuTopologyInfo& topo,
                                   double serial_alpha = 0.06,
                                   double coherence_beta_override = 0.0) noexcept;
 
-// Online Joseph-form Weighted RLS USL identifier with 1-in-16 paired delta=2 probing and 8% cliff abort.
 class OnlineUslIdentifier {
 public:
     static constexpr uint32_t kMaxDim           = 4u;
@@ -138,25 +132,20 @@ private:
     uint64_t seen_arms_mask_    = 0ULL;
     uint32_t sample_count_      = 0u;
     uint32_t epoch_counter_     = 0u;
-    uint32_t probe_phase_       = 0u; // 0=idle, 1=probe_low, 2=probe_high
+    uint32_t probe_phase_       = 0u;
     uint32_t probe_anchor_n_    = 1u;
     uint32_t drift_streak_      = 0u;
 };
 
-// Reserves 1 P-Core for the main thread when perf_cpu_set_count >= 5.
 int32_t ComputeSafeNormalWorkerCap(const CpuTopologyInfo& topo);
 
 WorkerCapRecommendation RecommendOptimalWorkers(const CpuTopologyInfo& topo,
                                                 uint32_t requested_normal,
                                                 uint32_t requested_low) noexcept;
 
-// Hybrid-CPU simulation worker budget: reserves 1 physical P-core for Main (perf_phys - 1),
-// safely overflows onto E-cores by +min(4, bg_phys / 4) when hybrid P+E with bg_phys >= 4,
-// degrades gracefully to (phys_cores - 1) on homogeneous CPUs, and clamps to [1, min(12, requested or 12)].
 uint32_t ComputeHybridSimWorkerBudget(const OsTopologyInfo& topo,
                                       uint32_t requested_workers = 0u) noexcept;
 
-// True on hybrid/asymmetric-L3/Steam Deck topologies where worker spin-hold starves the main thread.
 bool ShouldDisableWorkerSpinHold(const CpuTopologyInfo& topo);
 
 const CpuTopologyInfo& GetTopologyInfo();
@@ -171,5 +160,4 @@ bool InstallGetDoubleClickTimeIatCache(uintptr_t host_base,
                                        uint64_t ttl_ms = 5000ULL) noexcept;
 
 }
-
 

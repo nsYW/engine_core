@@ -13,16 +13,14 @@ struct WxDualMap {
     size_t           size            = 0;
     bool             wx_dual         = false;
     bool             used_large_page = false;
-    // Append-only fields for ABI compatibility:
+    // Append-only fields for ABI compatibility.
     void*            unwind_table    = nullptr;
     RUNTIME_FUNCTION unwind_entry    = {};
 };
 
-// W^X dual-mapped region (rw=RW, rx=RX); strict_wx=true fails closed instead of RWX fallback.
 bool AllocWxDualMap(size_t min_bytes, bool prefer_large_pages, WxDualMap& out) noexcept;
 bool AllocWxDualMap(size_t min_bytes, bool prefer_large_pages, WxDualMap& out, bool strict_wx) noexcept;
 
-// Near-anchor W^X dual-map within +-max_dist (MapViewOfFile3 with Win7 MapViewOfFileEx/near-RW fallbacks).
 bool AllocNearWxDualMap(uintptr_t anchor_addr,
                         size_t size,
                         WxDualMap& out,
@@ -50,7 +48,6 @@ struct GrowableFunctionTableApi {
 
 const GrowableFunctionTableApi& GetGrowableFunctionTableApi() noexcept;
 
-// Registers/unregisters leaf x64 RUNTIME_FUNCTION + UNWIND_INFO via ntdll!RtlAddGrowableFunctionTable.
 bool RegisterGrowableUnwindTable(WxDualMap& region, size_t code_offset = 0, size_t code_size = 0) noexcept;
 void UnregisterGrowableUnwindTable(WxDualMap& region, bool process_terminating = false) noexcept;
 

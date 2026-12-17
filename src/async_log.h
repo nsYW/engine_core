@@ -7,22 +7,19 @@ namespace eng::log {
 constexpr uint32_t kInvalidChannel = 0xFFFFFFFFu;
 constexpr uint32_t kMaxChannels    = 16u;
 
-// Initialize logger state (loader-lock safe: does NOT spawn threads in DllMain).
 void InitAsyncLogger();
 
 void StartBackgroundDrainThread();
 
 uint32_t RegisterChannel(const char* path);
 
-// Lock-free on the hot path; never calls CreateFileA/CloseHandle on caller thread.
 void AppendLine(uint32_t channel_id, const char* line);
 
 void AppendLinePath(const char* path, const char* line);
 
 void FlushAll();
 
-// Mark process terminating immediately on DLL_PROCESS_DETACH(lpvReserved != nullptr) so
-// sync fallbacks never block on drain_lock held by an OS-terminated background thread.
+// Call in DLL_PROCESS_DETACH(lpvReserved != nullptr) so fallbacks never block on an OS-terminated worker's drain_lock.
 void NotifyProcessTerminating();
 
 void ShutdownAsyncLogger(bool process_terminating);

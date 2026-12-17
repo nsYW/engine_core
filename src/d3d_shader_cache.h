@@ -51,9 +51,8 @@ bool SaveCachedShaderBlob(const wchar_t* cache_dir,
                           const void* data,
                           size_t size);
 
-// Installs static/delay IAT hook on host_base's D3DCOMPILER_47.dll!D3DCompile.
 bool InitD3DShaderCache(const ShaderCacheConfig& cfg);
 void ShutdownD3DShaderCache();
 ShaderCacheStats GetD3DShaderCacheStats() noexcept;
 
-} // namespace eng::gfx
+}

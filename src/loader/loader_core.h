@@ -73,7 +73,7 @@ inline void LoadPluginsFromSubdir(const wchar_t* exe_dir,
             HMODULE hm = LoadLibraryExW(dll_path, nullptr,
                 LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
             if (!hm) {
-                // Fallback for Win7 without KB2533623
+                // Fallback for Win7 without KB2533623.
                 LoadLibraryW(dll_path);
             }
         }

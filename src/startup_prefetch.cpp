@@ -20,9 +20,9 @@ static_assert(sizeof(CONDITION_VARIABLE) == sizeof(void*), "CONDITION_VARIABLE m
 static_assert(sizeof(DWORD) == sizeof(uint32_t), "DWORD must be 32-bit");
 static_assert(sizeof(wchar_t) == sizeof(uint16_t), "Windows wchar_t must be 16-bit UTF-16");
 
-constexpr size_t   kManifestHeaderWireSize  = 28u; // magic(4) + version(4) + playset_hash(8) + entry_count(4) + fnv1a(8)
-constexpr size_t   kManifestHeaderPrefixLen = 20u; // magic(4) + version(4) + playset_hash(8) + entry_count(4)
-constexpr size_t   kEntryHeaderWireSize     = 12u; // char_count(4) + file_size(8)
+constexpr size_t   kManifestHeaderWireSize  = 28u;
+constexpr size_t   kManifestHeaderPrefixLen = 20u;
+constexpr size_t   kEntryHeaderWireSize     = 12u;
 constexpr size_t   kMinEntryWireSize        = kEntryHeaderWireSize + sizeof(uint16_t);
 constexpr uint32_t kMaxPathChars            = 32768u;
 constexpr uint32_t kHardMaxManifestEntries  = 262144u;
@@ -522,7 +522,7 @@ uint64_t StreamSequentialRead(
     return total_read;
 }
 
-} // namespace
+}
 
 namespace detail {
 
@@ -552,12 +552,10 @@ struct PrefetchRunState {
     }
 };
 
-} // namespace detail
+}
 
 namespace {
 
-// Prefetches a single file into the OS page cache / RAM.
-// Returns false when the worker should stop (cancelled or byte budget exhausted).
 bool PrefetchSingleFile(
     detail::PrefetchRunState& state,
     const std::wstring&       raw_path,
@@ -811,7 +809,7 @@ unsigned long __stdcall PoolCoordinatorEntry(void* raw_param) {
     return 0u;
 }
 
-} // namespace
+}
 
 StartupPrefetchEngine::StartupPrefetchEngine(size_t max_entries) noexcept
     : max_entries_(max_entries)
@@ -845,7 +843,6 @@ std::wstring StartupPrefetchEngine::normalize_path(std::wstring_view raw_path) {
         }
     }
 
-    // Strip Win32 extended-length prefixes while preserving UNC double slash.
     if (s.size() >= 8u && s.compare(0u, 8u, L"//?/unc/") == 0) {
         s.replace(0u, 8u, L"//");
     } else if (s.size() >= 4u && s.compare(0u, 4u, L"//?/") == 0) {
@@ -854,7 +851,6 @@ std::wstring StartupPrefetchEngine::normalize_path(std::wstring_view raw_path) {
 
     const bool is_unc = (s.size() >= 2u && s[0] == L'/' && s[1] == L'/');
 
-    // Collapse consecutive slashes (preserving leading "//" for UNC paths).
     std::wstring collapsed;
     collapsed.reserve(s.size());
     size_t idx = 0u;
@@ -998,7 +994,7 @@ bool StartupPrefetchEngine::record_access(std::wstring_view path, uint64_t file_
         return false;
     }
 
-    // Reserve vector slot before mutating seen_paths_ so bad_alloc never leaves containers desynced.
+    // Reserve vector slot before mutating seen_paths_ so bad_alloc cannot desync containers.
     recorded_.reserve(recorded_.size() + 1u);
     auto [it, inserted] = seen_paths_.insert(norm);
     if (!inserted) {
@@ -1222,7 +1218,6 @@ bool StartupPrefetchEngine::load_manifest(
         return false;
     }
 
-    // Verify FNV-1a checksum across header prefix + payload BEFORE reserving out_paths.
     uint64_t computed = kFnv1aOffsetBasis;
     computed = Fnv1aUpdate(computed, raw.data(), kManifestHeaderPrefixLen);
     if (payload_bytes > 0u) {
@@ -1329,14 +1324,13 @@ bool StartupPrefetchEngine::launch_prefetch(
             return true;
         }
 
-        // Hold a sentinel ref (+1) during thread spawn so early-finishing workers cannot
-        // finalize elapsed_us before all threads have been launched.
+        // Hold sentinel ref (+1) during thread spawn so early-finishing workers cannot finalize elapsed_us early.
         state->active_workers.store(1u, std::memory_order_release);
         current_run_ = state;
         launching_   = true;
     }
 
-    // Pin our containing module while background prefetch threads are alive.
+    // Pin containing module while background prefetch threads are alive.
     HMODULE hPin = nullptr;
     GetModuleHandleExA(
         GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
@@ -1383,7 +1377,6 @@ bool StartupPrefetchEngine::launch_prefetch(
             }
         }
     } catch (...) {
-        // Proceed with any already-spawned workers (or cleanly tear down below if none).
     }
 
     {
@@ -1515,4 +1508,4 @@ PrefetchStats StartupPrefetchEngine::stats() const noexcept {
     return out;
 }
 
-} // namespace eng::io
+}

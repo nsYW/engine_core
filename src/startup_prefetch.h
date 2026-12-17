@@ -35,10 +35,9 @@ struct PrefetchStats {
     uint64_t elapsed_us       = 0u;
 };
 
-// DllMain-safe construction (spawns no threads); destructor checks RtlDllShutdownInProgress() to avoid Loader Lock deadlocks.
 class StartupPrefetchEngine {
 public:
-    static constexpr uint32_t kManifestMagic          = 0x50465345u; // "ESFP"
+    static constexpr uint32_t kManifestMagic          = 0x50465345u;
     static constexpr uint32_t kManifestVersion        = 1u;
     static constexpr size_t   kDefaultMaxEntries      = 16384u;
     static constexpr size_t   kMaxManifestFileBytes   = 32u * 1024u * 1024u;
@@ -68,13 +67,11 @@ public:
 
     bool save_manifest(const std::wstring& manifest_path, uint64_t playset_hash) const;
 
-    // Validates header, size bounds (<= 32 MiB), and FNV-1a checksum before allocating out_paths.
     static bool load_manifest(
         const std::wstring&        manifest_path,
         uint64_t                   expected_playset_hash,
         std::vector<std::wstring>& out_paths);
 
-    // Caller must wait/cancel before destroying optional `pool`.
     bool launch_prefetch(
         std::vector<std::wstring>    paths,
         uint32_t                     max_threads     = kDefaultMaxThreads,
@@ -116,4 +113,4 @@ private:
     bool                                      launching_ = false;
 };
 
-} // namespace eng::io
+}

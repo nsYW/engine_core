@@ -204,7 +204,7 @@ TargetInspection InspectTargetOwnership(uintptr_t target_addr, uintptr_t host_ba
         }
     }
 
-    // Skip leading Intel CET ENDBR64 (F3 0F 1E FA) / ENDBR32 (F3 0F 1E FB) before inspecting detour opcodes.
+    // Skip leading Intel CET ENDBR64 (F3 0F 1E FA) / ENDBR32 (F3 0F 1E FB) before inspecting opcodes.
     size_t cet_off = 0u;
     if (read_sz >= 4u && raw[0] == 0xF3u && raw[1] == 0x0Fu && raw[2] == 0x1Eu &&
         (raw[3] == 0xFAu || raw[3] == 0xFBu)) {

@@ -16,18 +16,18 @@ static_assert(sizeof(SRWLOCK) == sizeof(void*), "SRWLOCK must be pointer-sized")
 static_assert(sizeof(CONDITION_VARIABLE) == sizeof(void*), "CONDITION_VARIABLE must be pointer-sized");
 static_assert(sizeof(DWORD) == sizeof(uint32_t), "DWORD must be 32-bit");
 
-constexpr DWORD  kWriteChunkBytes = 64u * 1024u * 1024u; // 64 MiB per WriteFile call
+constexpr DWORD  kWriteChunkBytes = 64u * 1024u * 1024u;
 constexpr size_t kMaxExitSpools   = 64u;
 
 struct ExitSpoolSlot {
-    std::atomic<uintptr_t> ptr{0u};     // 0=empty, 1=removing, >1=AsyncCommitSpool*
-    std::atomic<uint32_t>  readers{0u}; // active FlushAllRegisteredSpools readers
+    std::atomic<uintptr_t> ptr{0u};
+    std::atomic<uint32_t>  readers{0u};
 };
 
 using FnExitProcess = void(WINAPI*)(UINT);
 
 ExitSpoolSlot               g_exit_spools[kMaxExitSpools]{};
-std::atomic<int>            g_exit_barrier_state{0}; // 0=uninit, 1=installing, 2=installed
+std::atomic<int>            g_exit_barrier_state{0};
 std::atomic<FnExitProcess>  g_orig_exit_process{nullptr};
 std::atomic<bool>           g_exit_flush_entered{false};
 
@@ -303,7 +303,7 @@ bool AtomicCommitFile(
     return true;
 }
 
-} // namespace
+}
 
 AsyncCommitSpool::AsyncCommitSpool(size_t max_queue_depth) noexcept
     : max_queue_depth_(max_queue_depth > 0u ? max_queue_depth : 1u)
@@ -372,7 +372,6 @@ AsyncCommitSpool::CommitOutcome AsyncCommitSpool::ExecuteCommit(const SaveCommit
     }
 
     if (req.target_path.empty()) {
-        // Memory-only transform / callback bypass (e.g., MP Hotjoin network stream).
         out.written_bytes = transformed_ptr
             ? static_cast<uint64_t>(transformed_ptr->size())
             : out.raw_bytes;
@@ -572,7 +571,6 @@ bool AsyncCommitSpool::submit(SaveCommitRequest req) {
         return outcome.ok;
     }
 
-    // AsyncBackground path: bounded FIFO handoff to single ordered background worker.
     ScopedSrwExclusive lk(srw);
     if (on_worker && accepting_ && !terminating_.load(std::memory_order_acquire) &&
         queue_.size() >= max_queue_depth_) {
@@ -694,7 +692,6 @@ bool AsyncCommitSpool::RegisterForProcessExitFlush() noexcept {
         return false;
     }
 
-    // Deduplicate if a concurrent call registered the same spool in an earlier slot.
     for (size_t i = 0u; i < claimed; ++i) {
         if (g_exit_spools[i].ptr.load(std::memory_order_seq_cst) == self) {
             uintptr_t expected = self;
@@ -920,4 +917,4 @@ bool AsyncCommitSpool::is_worker_running() const noexcept {
     return worker_started_;
 }
 
-} // namespace eng::save
+}

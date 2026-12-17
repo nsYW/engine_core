@@ -88,7 +88,7 @@ struct ScopedAtomicOwnerGuard {
     ScopedAtomicOwnerGuard& operator=(const ScopedAtomicOwnerGuard&) = delete;
 };
 
-// Dynamic Win32 TLS slot (zero static PE .tls directory, zero __dyn_tls_init / _Init_thread_header).
+// Dynamic Win32 TLS slot avoids static PE .tls directory and MSVC _Init_thread_header locks.
 std::atomic<int> g_worker_idx_tls_state{0};
 DWORD            g_worker_idx_tls = TLS_OUT_OF_INDEXES;
 
@@ -163,7 +163,7 @@ struct ScopedParallelBarrierGuard {
                     if (done_cnt.load(std::memory_order_acquire) >= expected_workers) {
                         break;
                     }
-                    (void)_umwait(1u /* C0.1 low-latency */, __rdtsc() + chunk_tsc);
+                    (void)_umwait(1u, __rdtsc() + chunk_tsc);
                 } else {
                     _mm_pause();
                     _mm_pause();
@@ -191,7 +191,7 @@ static_assert(sizeof(std::atomic<int32_t>) == sizeof(int32_t), "atomic<int32_t> 
 static_assert(sizeof(std::atomic<uint32_t>) == sizeof(uint32_t), "atomic<uint32_t> must be 4 bytes for WaitOnAddress");
 static_assert(sizeof(std::atomic<uint64_t>) == sizeof(uint64_t), "atomic<uint64_t> must be 8 bytes");
 
-} // namespace
+}
 
 DeterministicPool::~DeterministicPool() {
     if (eng::os::IsDllShutdownInProgress()) {
@@ -246,7 +246,7 @@ void DeterministicPool::EcCancelWait() noexcept {
 
 void DeterministicPool::EcCommitWait(uint32_t waiter_slot, uint32_t expected_epoch) noexcept {
     WorkerWaiter& w = waiters_[waiter_slot];
-    w.state.store(1u /* waiting */, std::memory_order_relaxed);
+    w.state.store(1u, std::memory_order_relaxed);
 
     // Dekker 2PC commit: transition (prewaiter - 1, waiter + 1) iff epoch unchanged.
     uint64_t cur = state_.ec_state.load(std::memory_order_seq_cst);
@@ -264,7 +264,7 @@ void DeterministicPool::EcCommitWait(uint32_t waiter_slot, uint32_t expected_epo
         }
     }
 
-    // Push waiter_slot onto tagged lock-free Treiber stack (zero ABA via 32-bit monotonic tag).
+    // Tagged Treiber stack push (32-bit monotonic tag prevents ABA).
     uint64_t head = state_.waiter_stack.load(std::memory_order_relaxed);
     for (;;) {
         const uint32_t head_idx = static_cast<uint32_t>(head);
@@ -278,7 +278,6 @@ void DeterministicPool::EcCommitWait(uint32_t waiter_slot, uint32_t expected_epo
         }
     }
 
-    // Park until EcNotify pops us from waiter_stack and sets state = 2 (signaled).
     if (use_wait_on_addr_) {
         while (w.state.load(std::memory_order_acquire) == 1u) {
             uint32_t expected = 1u;
@@ -299,7 +298,6 @@ void DeterministicPool::EcCommitWait(uint32_t waiter_slot, uint32_t expected_epo
 }
 
 void DeterministicPool::EcNotify(uint32_t max_wake) noexcept {
-    // Fast path: zero atomics / syscalls when no prewaiters and no parked waiters exist.
     uint64_t cur = state_.ec_state.load(std::memory_order_seq_cst);
     if ((cur & kCountMask) == 0ULL) {
         return;
@@ -356,7 +354,7 @@ void DeterministicPool::EcNotify(uint32_t max_wake) noexcept {
     if (use_wait_on_addr_) {
         for (uint32_t i = 0u; i < popped_cnt; ++i) {
             WorkerWaiter& w = waiters_[popped[i]];
-            w.state.store(2u /* signaled */, std::memory_order_release);
+            w.state.store(2u, std::memory_order_release);
             g_pWakeByAddressSingle(reinterpret_cast<void*>(&w.state));
         }
     } else {
@@ -364,7 +362,7 @@ void DeterministicPool::EcNotify(uint32_t max_wake) noexcept {
         auto* cv  = reinterpret_cast<CONDITION_VARIABLE*>(&cv_storage_);
         AcquireSRWLockExclusive(srw);
         for (uint32_t i = 0u; i < popped_cnt; ++i) {
-            waiters_[popped[i]].state.store(2u /* signaled */, std::memory_order_release);
+            waiters_[popped[i]].state.store(2u, std::memory_order_release);
         }
         ReleaseSRWLockExclusive(srw);
         WakeAllConditionVariable(cv);
@@ -433,7 +431,6 @@ void DeterministicPool::RunDynamicSlice(uint32_t shard_idx) {
 
         if (T <= 1u) return;
 
-        // StealHalf CAS from peer range deques (upper half [hi - half, hi)).
         bool stole_any    = false;
         bool saw_contend  = false;
         for (uint32_t step = 1u; step < T; ++step) {
@@ -454,7 +451,6 @@ void DeterministicPool::RunDynamicSlice(uint32_t shard_idx) {
                 const uint32_t first_chunk = ComputeLocalChunk(steal_cnt, j.count);
                 const uint32_t exec_hi     = steal_lo + first_chunk;
                 if (exec_hi < hi) {
-                    // Own deque is empty here; publish stolen remainder so idle peers can also steal.
                     range_deques_[my_shard].range.store(PackRange(exec_hi, hi), std::memory_order_release);
                 }
                 ExecuteRange(j, static_cast<int32_t>(steal_lo), static_cast<int32_t>(exec_hi));
@@ -500,12 +496,11 @@ void DeterministicPool::WorkerLoop(uint32_t worker_idx) {
                 break;
             }
 
-            // Adaptive spin window governed by cfg_.spin_window_us (qpc_spin_ticks_ / WAITPKG).
             if (cfg_.spin_window_us > 0u) {
                 if (use_waitpkg_ && spin_tsc_budget > 0ULL) {
                     const uint64_t dl = __rdtsc() + spin_tsc_budget;
                     (void)eng::waitpkg::SpinHoldWithWaitpkg(
-                        &state_.job_gen, dl, waitpkg_chunk, true, 1u /* C0.1 */,
+                        &state_.job_gen, dl, waitpkg_chunk, true, 1u,
                         [&]() noexcept {
                             cur_gen = state_.job_gen.load(std::memory_order_acquire);
                             return (cur_gen != last_gen) ||
@@ -687,7 +682,6 @@ DispatchResult DeterministicPool::DispatchImpl(const Job& j_in, uint32_t inline_
         state_.job           = j_in;
         state_.job.num_total = static_cast<int32_t>(T);
 
-        // Pre-partition [0, count) evenly across the T 64B-spaced per-worker range deques.
         const uint32_t total_u = static_cast<uint32_t>(j_in.count);
         const uint32_t base    = total_u / T;
         const uint32_t rem     = total_u % T;
@@ -704,8 +698,6 @@ DispatchResult DeterministicPool::DispatchImpl(const Job& j_in, uint32_t inline_
 
         const uint32_t next_gen = state_.job_gen.load(std::memory_order_relaxed) + 1u;
         state_.job_gen.store(next_gen, std::memory_order_seq_cst);
-        // Dekker 2PC notify: fast-path zero-syscall if all workers are spinning,
-        // else targeted WakeByAddressSingle for parked workers.
         EcNotify(W);
 
         eng::fpu::EnsureDeterministicMxcsr();
@@ -825,4 +817,4 @@ void DeterministicPool::Shutdown(bool process_terminating, bool join_workers) {
     }
 }
 
-} // namespace eng::par
+}

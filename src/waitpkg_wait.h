@@ -1,5 +1,4 @@
 #pragma once
-// WAITPKG (UMONITOR/UMWAIT) adaptive waits gated by CPUID.(7,0):ECX[5] + SEH probe.
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -18,10 +17,10 @@ __declspec(noinline) inline bool TryWaitpkgInstructionProbe() noexcept {
     __try {
         _umonitor(const_cast<uint32_t*>(&dummy));
         const uint64_t dl_c01 = __rdtsc() + 128ull;
-        (void)_umwait(1u /* C0.1 */, dl_c01);
+        (void)_umwait(1u, dl_c01);
         _umonitor(const_cast<uint32_t*>(&dummy));
         const uint64_t dl_c02 = __rdtsc() + 128ull;
-        (void)_umwait(0u /* C0.2 */, dl_c02);
+        (void)_umwait(0u, dl_c02);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -32,10 +31,10 @@ inline bool TscReached(uint64_t now, uint64_t deadline) noexcept {
     return static_cast<int64_t>(now - deadline) >= 0;
 }
 
-} // namespace detail
+}
 
 inline bool HasWaitpkg() noexcept {
-    static std::atomic<int32_t> s_state{-1}; // -1=unprobed, 0=no, 1=yes
+    static std::atomic<int32_t> s_state{-1};
     int32_t cur = s_state.load(std::memory_order_acquire);
     if (cur >= 0) return cur != 0;
 
@@ -53,7 +52,6 @@ inline bool HasWaitpkg() noexcept {
     return ok;
 }
 
-// Deadlock-free adaptive byte-range wait; completes when (uint8_t)(*state_ptr - done_min) <= done_span.
 inline void WaitByteRangeV2(const volatile uint8_t* state_ptr,
                             uint8_t done_min,
                             uint8_t done_span,
@@ -87,7 +85,7 @@ inline void WaitByteRangeV2(const volatile uint8_t* state_ptr,
             if (detail::TscReached(now, p1_end)) break;
             const uint64_t next_chunk = now + chunk25;
             const uint64_t dl = detail::TscReached(next_chunk, p1_end) ? p1_end : next_chunk;
-            (void)_umwait(1u /* C0.1 */, dl);
+            (void)_umwait(1u, dl);
         } else {
             _mm_pause();
             _mm_pause();
@@ -122,14 +120,12 @@ inline void WaitByteRangeV2(const volatile uint8_t* state_ptr,
         }
     }
 
-    // Long straggler wait: bounded C0.2 UMWAIT / SwitchToThread, then escalate to Sleep(0) -> Sleep(1)
-    // so preempted workers never cause unbounded spin-thrashing or P-core turbo downclocking.
     uint32_t rounds = 0u;
     while (static_cast<uint8_t>(*state_ptr - done_min) > done_span) {
         if (use_waitpkg && rounds < 16u) {
             _umonitor(const_cast<uint8_t*>(state_ptr));
             if (static_cast<uint8_t>(*state_ptr - done_min) <= done_span) break;
-            (void)_umwait(0u /* C0.2 */, __rdtsc() + chunk100);
+            (void)_umwait(0u, __rdtsc() + chunk100);
             if (static_cast<uint8_t>(*state_ptr - done_min) <= done_span) break;
             if ((++rounds & 3u) == 0u) {
                 ++local_yields;
@@ -182,4 +178,4 @@ inline bool SpinHoldWithWaitpkg(const volatile void* watch_ptr,
     }
 }
 
-} // namespace eng::waitpkg
+}

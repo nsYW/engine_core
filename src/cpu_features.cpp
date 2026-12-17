@@ -12,7 +12,7 @@ namespace eng::cpu {
 
 namespace {
 
-std::atomic<int> g_features_state{0}; // 0=uninit, 1=initing, 2=ready
+std::atomic<int> g_features_state{0};
 CpuFeatures      g_features{};
 
 CpuFeatures DetectCpuFeaturesOnce() {

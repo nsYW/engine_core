@@ -243,7 +243,7 @@ bool AllocWxDualMapImpl(size_t min_bytes, bool prefer_large_pages, WxDualMap& ou
     return true;
 }
 
-} // namespace
+}
 
 bool AllocWxDualMap(size_t min_bytes, bool prefer_large_pages, WxDualMap& out) noexcept {
     return AllocWxDualMapImpl(min_bytes, prefer_large_pages, out, false);
@@ -286,10 +286,6 @@ bool AllocNearWxDualMap(uintptr_t anchor_addr,
     max_addr = aligned_hi - 1u;
     if (max_addr <= min_addr || (max_addr - min_addr + 1u) < sz) return false;
 
-    // Primary path: backing section (maximum access ERW) mapped as two strictly W^X views:
-    //   rx_base = PAGE_EXECUTE_READ within [min_addr, max_addr]
-    //   rw_base = PAGE_READWRITE (FILE_MAP_WRITE) at any address
-    // Zero RWX pages are ever mapped into the process.
     HANDLE hMap = CreateFileMappingW(
         INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE,
         static_cast<DWORD>(sz >> 32),
@@ -403,7 +399,6 @@ bool RegisterGrowableUnwindTable(WxDualMap& region, size_t code_offset, size_t c
         return false;
     }
 
-    // Place 4-byte leaf UNWIND_INFO (Version=1, Flags=0, Prolog=0, Codes=0, Frame=0) inside the region.
     size_t unwind_rva = 0u;
     if (code_offset + eff_size + 16u <= region.size) {
         unwind_rva = (region.size - 16u) & ~size_t(3u);

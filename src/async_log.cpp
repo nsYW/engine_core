@@ -243,7 +243,7 @@ HANDLE OpenLogHandleW(const wchar_t* wpath, bool already_opened) noexcept {
                        nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
 }
 
-// Caller MUST hold drain_lock (or terminating == true).
+// Caller must hold drain_lock (or terminating == true).
 HANDLE EnsureChannelHandle(uint32_t ch_id) {
     if (ch_id >= kMaxChannels) return INVALID_HANDLE_VALUE;
     Channel& ch = g_log.channels[ch_id];
@@ -255,7 +255,6 @@ HANDLE EnsureChannelHandle(uint32_t ch_id) {
     HANDLE h = INVALID_HANDLE_VALUE;
     if (Utf8OrAcpToWide(ch.path, raw_wpath, kMaxWidePath) &&
         NormalizeLongPathW(raw_wpath, primary_wpath, kMaxWidePath)) {
-        // Truncate cleanly at most ONCE per process launch; any subsequent re-open appends so logs are never wiped.
         h = OpenLogHandleW(primary_wpath, ch.opened_once);
     }
     if (h == INVALID_HANDLE_VALUE) {
@@ -337,7 +336,7 @@ ProducerRing* AcquireThreadRing() {
     return nullptr;
 }
 
-// Must be called with drain_lock held (or during process termination).
+// Caller must hold drain_lock (or terminating == true).
 void DrainAllRingsLocked() {
     constexpr uint32_t kBatchCap = 8192u;
     char     batch_buf[kBatchCap];

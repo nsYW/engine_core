@@ -18,7 +18,7 @@ namespace {
 
 using FnSetThreadAffinityMask = DWORD_PTR(WINAPI*)(HANDLE, DWORD_PTR);
 
-std::atomic<int>                     g_shield_init_state{0}; // 0=uninit, 1=initing, 2=hooked
+std::atomic<int>                     g_shield_init_state{0};
 std::atomic<FnSetThreadAffinityMask> g_orig_set_thread_affinity{nullptr};
 std::atomic<uint32_t>                g_main_tid{0u};
 std::atomic<bool>                    g_shield_active{false};
@@ -50,20 +50,16 @@ DWORD_PTR WINAPI DetourSetThreadAffinityMask(HANDLE hThread, DWORD_PTR dwThreadA
     return orig_fn ? orig_fn(hThread, dwThreadAffinityMask) : 0u;
 }
 
-} // namespace
+}
 
 PoolSizingPlan ComputeRecommendedPoolSplit(const eng::os::CpuTopologyInfo& topo) noexcept {
     PoolSizingPlan plan{};
     if (topo.is_steam_deck) {
-        // Steam Deck (4C/8T Zen 2 APU, 15W TDP): cap Normal = 4 and BelowNormal = 2
-        // to eliminate thermal/power throttling while keeping the deadlock-free floor.
         plan.normal_workers       = 4u;
         plan.below_normal_workers = 2u;
         return plan;
     }
 
-    // Delegate Normal worker count to the unified USL topology model while preserving
-    // the verified deadlock-free floor (normal >= 4, below_normal >= 2).
     const eng::os::WorkerCapRecommendation rec = eng::os::RecommendOptimalWorkers(topo, 64u, 32u);
     plan.normal_workers = std::max<uint32_t>(4u, rec.normal_workers);
 
@@ -205,7 +201,6 @@ void SafeTaskSpinWait(const volatile uint8_t* state_ptr,
                 _umonitor(const_cast<uint8_t*>(state_ptr));
                 if (*state_ptr >= done_threshold) return;
                 const uint64_t deadline = __rdtsc() + wait_ticks;
-                // ctrl bit 0: 1 = C0.1 fast wake, 0 = C0.2 deeper sleep.
                 const unsigned int ctrl = (round < 2u) ? 1u : 0u;
                 (void)_umwait(ctrl, deadline);
             }
@@ -222,7 +217,6 @@ void SafeTaskSpinWait(const volatile uint8_t* state_ptr,
         SwitchToThread();
     }
 
-    // Cooperative bounded sleep (never infinite wait: workers do not signal a CV).
     uint32_t sleep_rounds = 0u;
     while (*state_ptr < done_threshold) {
         if (sleep_rounds < 4u) {
@@ -321,14 +315,14 @@ bool EmitRel32Jmp(uint8_t*& p, const uint8_t* end, uintptr_t target_addr) noexce
     return true;
 }
 
-} // namespace
+}
 
 bool InstallSpinPauseYieldStub(const SpinPauseYieldStubSpec& spec) noexcept {
     if (!spec.site_addr || spec.patch_len < 5u || spec.patch_len > 24u || spec.pause_count == 0u) {
         return false;
     }
     if (spec.poll_task_state) {
-        // Reject RSP (requires SIB) and out-of-range register encodings.
+        // Reject RSP (reg 4 requires SIB) and out-of-range register encodings.
         if (spec.base_reg_idx == 4u || spec.base_reg_idx > 7u) return false;
         if (spec.off_state > 0x7FFFFFFFu) return false;
     }
@@ -362,7 +356,7 @@ bool InstallSpinPauseYieldStub(const SpinPauseYieldStubSpec& spec) noexcept {
     uint8_t* jbe_patch = nullptr;
 
     if (spec.poll_task_state) {
-        // Load task/impl pointer into RDX before touching RCX (preserves RCX even if base_reg_idx == 1).
+        // Load task/impl pointer into RDX before touching RCX (preserves RCX when base_reg_idx == 1).
         if (spec.off_impl >= 0) {
             if (spec.off_impl <= 0x7F) {
                 p[0] = 0x48u;
@@ -391,7 +385,7 @@ bool InstallSpinPauseYieldStub(const SpinPauseYieldStubSpec& spec) noexcept {
         p += 2u;
     }
 
-    // Preserve RCX (keeps Sleep(ecx) arg & Win64 16B stack alignment intact before relocated call).
+    // Preserve RCX (Sleep arg) and Win64 16-byte RSP alignment across relocated call.
     p[0] = 0x51u; p += 1u;
     p[0] = 0xB9u;
     std::memcpy(p + 1, &loops, 4u);
@@ -402,7 +396,6 @@ bool InstallSpinPauseYieldStub(const SpinPauseYieldStubSpec& spec) noexcept {
     p += sizeof(kPause4);
 
     if (spec.poll_task_state) {
-        // movzx eax, byte ptr [rdx + off_state]
         if (spec.off_state <= 0x7Fu) {
             p[0] = 0x0Fu; p[1] = 0xB6u; p[2] = 0x42u;
             p[3] = static_cast<uint8_t>(spec.off_state);
@@ -413,7 +406,6 @@ bool InstallSpinPauseYieldStub(const SpinPauseYieldStubSpec& spec) noexcept {
             std::memcpy(p + 3, &disp, 4u);
             p += 7u;
         }
-        // sub al, done_state_min; cmp al, done_state_span; jbe done_pop
         p[0] = 0x2Cu; p[1] = spec.done_state_min;
         p[2] = 0x3Cu; p[3] = spec.done_state_span;
         p[4] = 0x76u; p[5] = 0x00u;
@@ -421,7 +413,6 @@ bool InstallSpinPauseYieldStub(const SpinPauseYieldStubSpec& spec) noexcept {
         p += 6u;
     }
 
-    // dec ecx; jne loop_top
     p[0] = 0xFFu; p[1] = 0xC9u;
     p[2] = 0x75u;
     const intptr_t rel_lp = loop_top - (p + 4);
@@ -432,7 +423,6 @@ bool InstallSpinPauseYieldStub(const SpinPauseYieldStubSpec& spec) noexcept {
     p[3] = static_cast<uint8_t>(static_cast<int8_t>(rel_lp));
     p += 4u;
 
-    // pop rcx (restores RCX and 16-byte RSP alignment before original yield instruction(s))
     p[0] = 0x59u; p += 1u;
 
     if (!EmitRelocatedSiteBytes(spec.site_addr, orig_bytes, spec.patch_len, p, end)) {
@@ -488,4 +478,4 @@ bool EmitHourlySpinWaitStub(uintptr_t site_addr,
     return InstallSpinPauseYieldStub(spec);
 }
 
-} // namespace eng::tamer
+}

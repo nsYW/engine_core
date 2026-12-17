@@ -30,8 +30,6 @@ struct SlabBinding {
 
 bool InitSlabAllocator(const SlabBinding& binding, const char* log_path);
 
-// Zero-signature mode for static-CRT (/MT) hosts using GetProcessHeap() (e.g. HOI4, Stellaris):
-// auto-resolves KERNEL32 HeapAlloc/HeapFree/HeapReAlloc/HeapSize IAT slots from host_base PE headers.
 bool InitSlabAllocatorAutoIat(uintptr_t host_base,
                               const char* host_name,
                               const char* log_tag,
@@ -50,5 +48,4 @@ bool  TestIsInSlabArena(const void* ptr);
 bool  TestVerifyNtdllPrologues();
 
 }
-
 

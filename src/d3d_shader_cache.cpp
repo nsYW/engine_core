@@ -21,7 +21,7 @@ namespace eng::gfx {
 
 namespace {
 
-constexpr uint32_t kShaderCacheMagic   = 0x43425844u; // "DXBC" cache header
+constexpr uint32_t kShaderCacheMagic   = 0x43425844u;
 constexpr uint32_t kShaderCacheVersion = 1u;
 constexpr uint32_t kMaxCachedBlobBytes = 16u * 1024u * 1024u;
 constexpr size_t   kCacheDirCap        = 1024u;
@@ -43,7 +43,6 @@ struct DiskBlobHeader {
 };
 #pragma pack(pop)
 
-// Minimal COM vtable definition for ID3DBlob (avoids pulling d3dcommon.h / d3dcompiler.lib).
 struct MiniD3DBlobVtbl {
     HRESULT(STDMETHODCALLTYPE* QueryInterface)(void*, const GUID&, void**);
     ULONG(STDMETHODCALLTYPE* AddRef)(void*);
@@ -69,7 +68,7 @@ using FnD3DCompile = HRESULT(WINAPI*)(LPCVOID pSrcData,
 
 using FnD3DCreateBlob = HRESULT(WINAPI*)(SIZE_T Size, MiniD3DBlob** ppBlob);
 
-std::atomic<int>             g_init_state{0}; // 0=uninit, 1=initing, 2=hooked
+std::atomic<int>             g_init_state{0};
 std::atomic<FnD3DCompile>    g_orig_d3d_compile{nullptr};
 std::atomic<FnD3DCreateBlob> g_d3d_create_blob{nullptr};
 SRWLOCK                      g_cfg_lock = SRWLOCK_INIT;
@@ -104,8 +103,7 @@ struct RamCacheState {
     size_t                                                           total_bytes = 0u;
 };
 
-// Intentionally immortal singletons so late process-exit callers never touch destroyed containers.
-// Lock-free 3-state atomic init avoids MSVC _Init_thread_header TLS locks.
+// Immortal singleton via 3-state atomic init avoids shutdown UAF and MSVC _Init_thread_header TLS locks.
 std::atomic<int>                              g_ram_cache_state{0};
 RamCacheState*                                g_ram_cache_ptr = nullptr;
 std::atomic<int>                              g_spool_slot_state{0};
@@ -294,7 +292,7 @@ bool NormalizeCacheDirW(const wchar_t* raw_dir, wchar_t* out, size_t out_cap) no
     if (!raw_dir || !raw_dir[0] || !out || out_cap == 0u) return false;
     const size_t max_in = (out_cap < kCacheDirCap) ? out_cap : kCacheDirCap;
     const size_t raw_len = wcsnlen(raw_dir, max_in);
-    if (raw_len == 0u || raw_len >= max_in) return false; // Reject silent truncation
+    if (raw_len == 0u || raw_len >= max_in) return false;
 
     wchar_t tmp[kCacheDirCap]{};
     for (size_t i = 0; i < raw_len; ++i) {
@@ -421,8 +419,6 @@ bool EnqueueAsyncShaderBlobWrite(const wchar_t* cache_dir,
     }
     if (eng::os::IsDllShutdownInProgress()) return false;
 
-    // Non-blocking backpressure guard: never stall the main/render thread if disk queue is saturated
-    // (the compiled blob is already resident in the in-RAM hot cache for this launch).
     const uint32_t prev_pending = g_async_pending.fetch_add(1u, std::memory_order_acq_rel);
     if (prev_pending >= static_cast<uint32_t>(kAsyncSpoolMaxDepth)) {
         g_async_pending.fetch_sub(1u, std::memory_order_release);
@@ -496,8 +492,7 @@ HRESULT WINAPI DetourD3DCompile(LPCVOID pSrcData,
 
     const FnD3DCreateBlob create_blob = g_d3d_create_blob.load(std::memory_order_acquire);
 
-    // Guardrail: never cache when custom ID3DInclude* is supplied (included file contents could vary)
-    // or when pDefines exceeds kMaxShaderMacros.
+    // Never cache when custom ID3DInclude* is supplied or pDefines exceeds kMaxShaderMacros.
     if (!g_active.load(std::memory_order_acquire) ||
         !create_blob || !pSrcData || SrcDataSize == 0u ||
         pInclude != nullptr || defines_overflow || !ppCode) {
@@ -514,11 +509,9 @@ HRESULT WINAPI DetourD3DCompile(LPCVOID pSrcData,
     const ShaderCacheKey key = ComputeShaderCacheKey(
         pSrcData, static_cast<size_t>(SrcDataSize), pEntrypoint, pTarget, Flags1, Flags2, pDefines);
 
-    // Fast path 1: SRW-shared in-RAM hot cache (zero disk I/O for duplicate D3DCompile calls).
     std::vector<uint8_t> cached;
     bool hit = RamCacheLookup(key, cached);
     if (!hit) {
-        // Fast path 2: atomic CRC32-validated disk cache; promote hits into RAM hot cache.
         if (LoadCachedShaderBlob(local_cache_dir, key, cached) && !cached.empty()) {
             RamCacheInsert(key, cached.data(), cached.size());
             hit = true;
@@ -554,7 +547,7 @@ HRESULT WINAPI DetourD3DCompile(LPCVOID pSrcData,
     return hr;
 }
 
-} // namespace
+}
 
 ShaderCacheKey ComputeShaderCacheKey(const void* src_data,
                                      size_t src_size,
@@ -696,7 +689,7 @@ bool InitD3DShaderCache(const ShaderCacheConfig& cfg) {
     for (;;) {
         int st = g_init_state.load(std::memory_order_acquire);
         if (st == 2) {
-            // Already hooked: refresh config & re-enable WITHOUT re-hooking IAT over &DetourD3DCompile!
+            // Already hooked: refresh config without re-hooking IAT over DetourD3DCompile.
             AcquireSRWLockExclusive(&g_cfg_lock);
             const bool dir_changed = (std::wcscmp(g_cache_dir, norm_dir) != 0);
             std::memcpy(g_cache_dir, norm_dir, sizeof(g_cache_dir));
@@ -760,9 +753,7 @@ bool InitD3DShaderCache(const ShaderCacheConfig& cfg) {
 
     FnD3DCompile resolved_orig = reinterpret_cast<FnD3DCompile>(cur_slot_val);
     if (is_delay_iat) {
-        // If the .didat slot still points to an unresolved __tailMerge stub inside host_base,
-        // resolve the real export directly so calling original never triggers __delayLoadHelper2
-        // to overwrite our hooked .didat slot.
+        // Resolve unresolved __tailMerge stub directly so calling original never lets __delayLoadHelper2 clobber our .didat hook.
         uint32_t host_ts = 0u;
         uint32_t host_img_sz = 0u;
         const uintptr_t cur_uptr = reinterpret_cast<uintptr_t>(cur_slot_val);
@@ -830,4 +821,4 @@ ShaderCacheStats GetD3DShaderCacheStats() noexcept {
     return st;
 }
 
-} // namespace eng::gfx
+}

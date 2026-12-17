@@ -22,7 +22,7 @@ SlabBinding g_binding{};
 alignas(128) std::atomic<HANDLE> g_crt_heap{nullptr};
 alignas(128) std::atomic<bool>   g_accept_new{false};
 alignas(128) std::atomic<bool>   g_initialized{false};
-alignas(128) std::atomic<int>    g_init_state{0}; // 0=uninit, 1=initializing, 2=initialized
+alignas(128) std::atomic<int>    g_init_state{0};
 
 alignas(128) std::atomic<uint64_t> g_passthrough_allocs{0};
 alignas(128) std::atomic<uint64_t> g_cross_dll_frees{0};
@@ -57,7 +57,6 @@ __forceinline HANDLE GetHostCrtHeap() {
     if (g_binding.host_base && g_binding.rva_crt_heap_ptr) {
         cur = *reinterpret_cast<HANDLE const*>(g_binding.host_base + g_binding.rva_crt_heap_ptr);
     } else {
-        // Zero-signature ProcessHeap mode (static /MT hosts like HOI4 & Stellaris use GetProcessHeap()).
         cur = GetProcessHeap();
     }
     if (cur) g_crt_heap.store(cur, std::memory_order_release);
@@ -199,7 +198,7 @@ void ConfigureMimalloc() {
     mi_process_init();
 
     const bool low_ram = eng::cpu::IsLowRamMachine();
-    // On-demand slice commit prevents multi-GB per-thread virtual commit spikes (20GB+ on 28T mods).
+    // On-demand slice commit prevents multi-GB per-thread virtual commit spikes on high-thread systems.
     mi_option_set(mi_option_eager_commit, 0);
     mi_option_set(mi_option_purge_delay, low_ram ? 10 : 200);
     mi_option_set(mi_option_show_errors, 0);
@@ -275,12 +274,11 @@ bool InitSlabAllocator(const SlabBinding& binding, const char* log_path) {
         }
     }
 
-    // Pin DLL in memory permanently before activating ntdll shields so FreeLibrary can never unmap them.
+    // Pin DLL permanently before activating ntdll shields so FreeLibrary can never unmap them.
     HMODULE hPin = nullptr;
     GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
                        reinterpret_cast<LPCSTR>(&DetourRtlFreeHeap), &hPin);
 
-    // Atomic transactional install via unified PatchRegistry (SEH + prologue safety + CET ENDBR64 + W^X RX seal)
     perf_hook::PatchTransaction txn(false);
     bool n0 = false, n1 = false, n2 = false;
     bool ok = true;
@@ -368,7 +366,7 @@ bool InitSlabAllocatorAutoIat(uintptr_t host_base,
     b.host_base            = host_base;
     b.host_name            = host_name ? host_name : "host.exe";
     b.log_tag              = log_tag ? log_tag : "engine";
-    b.rva_crt_heap_ptr     = 0u; // ProcessHeap mode
+    b.rva_crt_heap_ptr     = 0u;
     b.rva_iat_heap_alloc   = resolve_heap_rva("HeapAlloc");
     b.rva_iat_heap_free    = resolve_heap_rva("HeapFree");
     b.rva_iat_heap_realloc = resolve_heap_rva("HeapReAlloc");
@@ -445,7 +443,6 @@ bool TestVerifyNtdllPrologues() {
     void* p0 = reinterpret_cast<void*>(GetProcAddress(hNtdll, names[0]));
     if (!p0) return false;
 
-    // Verify 5-byte near-jump allocation near ntdll + W^X transition via unified PatchRegistry
     bool is_near = false;
     if (!perf_hook::ProbeNearPoolWxForAnchor(reinterpret_cast<uintptr_t>(p0), &is_near)) {
         printf("[FAIL] ProbeNearPoolWxForAnchor failed\n");

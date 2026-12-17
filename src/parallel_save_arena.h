@@ -30,7 +30,7 @@ void DispatchBlocks(
     BlockTaskCallback            run_block,
     std::atomic<int32_t>*        cancel_flag);
 
-} // namespace detail
+}
 
 class ShardByteWriter {
 public:
@@ -144,7 +144,6 @@ struct SaveShardBuffer {
     bool           empty() const noexcept { return bytes.empty(); }
 };
 
-// Ordered sequence of shards whose concatenation is 100% byte-identical to sequential [0..entity_count-1].
 struct ShardedSavePayload {
     std::vector<SaveShardBuffer> shards;
     uint64_t                     serialize_us = 0u;
@@ -179,8 +178,6 @@ struct ShardedSavePayload {
         }
     }
 
-    // Streams non-empty shards in exact ascending order to fn(const uint8_t* data, size_t len).
-    // If fn returns a bool-convertible type, returning false aborts iteration and returns false.
     template <typename Fn>
     auto for_each_chunk(Fn&& fn) const {
         using Ret = std::invoke_result_t<Fn&, const uint8_t*, size_t>;
@@ -210,7 +207,6 @@ struct ParallelSaveConfig {
     uint32_t max_blocks               = 1024u;
 };
 
-// Sharded parallel entity serializer: zero disk I/O, byte-identical to sequential [0..entity_count-1].
 class ParallelSaveArena {
 public:
     static constexpr size_t   kMaxShardInitialReserve = 64u * 1024u * 1024u;
@@ -346,4 +342,4 @@ public:
     }
 };
 
-} // namespace eng::save
+}

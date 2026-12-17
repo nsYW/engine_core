@@ -34,7 +34,7 @@ public:
     void Configure(const PoolConfig& cfg);
     uint32_t ComputeTargetWorkerCount() const;
 
-    // Lazily spawns worker threads on first parallel dispatch (never call inside DllMain).
+    // Lazily spawns worker threads on first dispatch (never call inside DllMain).
     void EnsureStarted();
 
     DispatchResult Dispatch(int32_t start, int32_t count, void* ctx, IndexedTaskFn fn);
@@ -45,8 +45,7 @@ public:
 
     DispatchResult DispatchMsvcDoCall(int32_t start, int32_t count, void* impl, MsvcDoCallFn do_call);
 
-    // Set join_workers=true ONLY outside DllMain (e.g. stack/heap-owned pools or unit tests) to avoid UAF.
-    // Inside DllMain(DLL_PROCESS_DETACH), pass join_workers=false to avoid OS Loader Lock deadlock.
+    // Pass join_workers=false inside DllMain(DLL_PROCESS_DETACH) to avoid Loader Lock deadlock; true outside to avoid UAF.
     void Shutdown(bool process_terminating, bool join_workers = false);
 
     uint32_t ActiveWorkers() const noexcept { return worker_count_; }
@@ -62,15 +61,13 @@ private:
         uint32_t           worker_idx = 0u;
     };
 
-    // 64B-spaced heap-allocated per-worker 64-bit range-split deque: {end:32, start:32}
     struct WorkerRangeSlot {
         std::atomic<uint64_t> range{0ULL};
         uint8_t               pad[56]{};
     };
 
-    // 64B-spaced heap-allocated per-worker Waiter node for Dekker 2PC NonblockingEventCount
     struct WorkerWaiter {
-        std::atomic<uint32_t> state{0u};          // 0=idle, 1=waiting, 2=signaled
+        std::atomic<uint32_t> state{0u};
         uint32_t              next_idx{0xFFFFFFFFu};
         uint8_t               pad[56]{};
     };
@@ -98,9 +95,9 @@ private:
         alignas(128) std::atomic<uint32_t> done_cnt{0};
         alignas(128) std::atomic<int32_t>  cancel_flag{0};
         alignas(128) std::atomic<uint32_t> shutdown_flag{0};
-        // Dekker 2PC NonblockingEventCount: bits[0..15]=prewaiter, [16..31]=waiter, [32..63]=epoch
+        // Dekker 2PC ec_state: bits[0..15]=prewaiter, [16..31]=waiter, [32..63]=epoch.
         alignas(128) std::atomic<uint64_t> ec_state{0ULL};
-        // Tagged Treiber stack of parked WorkerWaiter indices: bits[0..31]=head_idx, [32..63]=aba_tag
+        // Tagged Treiber stack: bits[0..31]=head_idx, [32..63]=aba_tag.
         alignas(128) std::atomic<uint64_t> waiter_stack{0x00000000FFFFFFFFULL};
         alignas(128) std::atomic<uint32_t> active_owner{0};
     };

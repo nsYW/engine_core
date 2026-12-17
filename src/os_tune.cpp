@@ -17,7 +17,7 @@ namespace eng::os {
 namespace {
 
 CpuTopologyInfo         g_topo{};
-std::atomic<int>        g_init_state{0}; // 0=uninit, 1=initializing, 2=done
+std::atomic<int>        g_init_state{0};
 std::atomic<int>        g_lp_probe_state{0};
 std::atomic<bool>       g_lp_ready_atomic{false};
 std::atomic<size_t>     g_lp_min_atomic{0};
@@ -73,14 +73,13 @@ bool DisableEcoQos(bool* out_timer_throttle_disabled = nullptr) noexcept {
 
     PowerThrottlingStateLocal pts{};
     pts.Version     = 1;
-    pts.ControlMask = 0x1; // PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+    pts.ControlMask = 0x1;
     pts.StateMask   = 0x0;
     const bool ok_exec = fn(GetCurrentProcess(), static_cast<PROCESS_INFORMATION_CLASS>(4), &pts, sizeof(pts)) != FALSE;
 
-    // Win11 22H2+: also opt out of background/occluded timer-resolution throttling (gracefully ignored on older OS)
     PowerThrottlingStateLocal pts_tmr{};
     pts_tmr.Version     = 1;
-    pts_tmr.ControlMask = 0x4; // PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+    pts_tmr.ControlMask = 0x4;
     pts_tmr.StateMask   = 0x0;
     const bool ok_tmr = fn(GetCurrentProcess(), static_cast<PROCESS_INFORMATION_CLASS>(4), &pts_tmr, sizeof(pts_tmr)) != FALSE;
     if (out_timer_throttle_disabled) *out_timer_throttle_disabled = ok_tmr;
@@ -197,7 +196,6 @@ uint64_t EstimateTscKhz(int max_leaf) noexcept {
             return base_mhz * 1000ULL;
         }
     }
-    // Fallback: loader-lock-safe ~200us QPC vs __rdtsc() calibration (no Sleep).
     LARGE_INTEGER freq{}, q0{}, q1{};
     if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0) return 0ULL;
     const int64_t target_ticks = (freq.QuadPart >= 5000LL) ? (freq.QuadPart / 5000LL) : 1LL;
@@ -293,7 +291,6 @@ void InitOsTune() {
         return;
     }
 
-    // Baseline Win7/Win8.1/Wine safe CPU count before Win10+ CpuSets probe.
     g_topo.logical_cpus = eng::cpu::GetCpuFeatures().logical_cpus;
 
     g_topo.eco_qos_disabled = DisableEcoQos();
@@ -383,7 +380,7 @@ void InitOsTune() {
                     for (const auto& r : rows) {
                         const uint32_t core_key = (static_cast<uint32_t>(r.group) << 8) | static_cast<uint32_t>(r.core);
                         if (g_topo.has_soc_lpe && r.l3_kb == 0) {
-                            // Exclude zero-L3 SoC LP-E cores completely from g_bg_sets to prevent starvation.
+                            // Exclude zero-L3 SoC LP-E cores from g_bg_sets to prevent starvation.
                             ++lpe_count;
                             continue;
                         }
@@ -473,7 +470,7 @@ bool EnsureLargePagesPrivilege() {
         if (!g_topo.is_wine_proton) {
             ready = TryEnableLargePagePrivilege(lp_min);
         }
-        // Never mutate g_topo after InitOsTune() publication; store exclusively into atomic backing flags.
+        // Never mutate g_topo after InitOsTune() publication; write only to atomic backing flags.
         g_lp_min_atomic.store(lp_min, std::memory_order_release);
         g_lp_ready_atomic.store(ready, std::memory_order_release);
         g_lp_probe_state.store(2, std::memory_order_release);
@@ -676,11 +673,9 @@ UslTopologyModel BuildUslTopologyModel(const CpuTopologyInfo& topo,
                                      (topo.ccd_count >= 2u || topo.is_asymmetric_l3);
 
     if (topo.is_steam_deck) {
-        // Steam Deck (4C/8T Zen 2 APU, 15W TDP): thermal/power-throttling penalty peaks at N=4.
         m.beta  = 0.065;
         m.max_n = std::min<uint32_t>(logical, 8u);
     } else if (topo.is_asymmetric_l3) {
-        // Asymmetric dual-CCD X3D (e.g. 7950X3D / 9950X3D): unified 96MB V-Cache CCD0 domain.
         m.beta       = 0.0042;
         m.delta_beta = 0.018;
         const uint32_t perf_logical = (topo.perf_cpu_set_count > 0u)
@@ -692,10 +687,6 @@ UslTopologyModel BuildUslTopologyModel(const CpuTopologyInfo& topo,
         m.max_n         = (logical > 1u) ? (logical - 1u) : 1u;
         m.has_ccd_cliff = true;
     } else if (topo.is_hybrid_p_e) {
-        // Unified-L3 Hybrid P+E (Intel 12-14th gen HT, Arrow Lake non-HT, AMD Zen4c/5c):
-        // Count physical P-cores when E-cores exist so HT P-core systems (e.g. 14700K 8P/16T+12E)
-        // allocate 7 uncontested P-cores + 9 E-cores = 16 physical cores instead of cramming 15
-        // workers onto 8 HT P-cores while leaving all 12 E-cores idle.
         m.beta = 0.00175;
         const uint32_t perf_units = (topo.bg_phys_cores > 0u && topo.perf_phys_cores > 0u)
             ? topo.perf_phys_cores
@@ -717,11 +708,9 @@ UslTopologyModel BuildUslTopologyModel(const CpuTopologyInfo& topo,
         }
         if (m.perf_avail > m.max_n) m.perf_avail = m.max_n;
     } else if (topo.max_l3_kb >= 65536u && logical <= 16u && topo.ccd_count <= 1u) {
-        // AMD Single-CCD 96MB X3D (e.g. 5800X3D / 7800X3D / 9800X3D): unified V-Cache, 2T headroom.
         m.beta  = 0.0048;
         m.max_n = (logical > 2u) ? (logical - 2u) : 1u;
     } else if (dual_ccd_non_hybrid || logical > 16u) {
-        // AMD Dual-CCD symmetric non-X3D (e.g. 7950X / 9950X): cross-CCD Infinity Fabric cliff.
         m.beta  = 0.0065;
         m.max_n = (logical > 1u) ? (logical - 1u) : 1u;
         if (dual_ccd_non_hybrid) {
@@ -734,7 +723,6 @@ UslTopologyModel BuildUslTopologyModel(const CpuTopologyInfo& topo,
             m.has_ccd_cliff = (m.ccd_nc < m.max_n);
         }
     } else {
-        // General uniform desktop/laptop topology.
         m.beta  = 0.0065;
         m.max_n = (logical > 1u) ? (logical - 1u) : 1u;
     }
@@ -762,7 +750,7 @@ double EvalUslThroughput(const UslTopologyModel& m, uint32_t n) noexcept {
     return (denom > 0.0) ? (w_eff / denom) : 0.0;
 }
 
-} // namespace
+}
 
 uint32_t ComputeUslOptimalWorkers(const CpuTopologyInfo& topo,
                                   double serial_alpha,
@@ -945,8 +933,6 @@ void OnlineUslIdentifier::InitializePriorState(uint32_t first_n, double first_ti
     theta_[2] = psi2;
     theta_[3] = psi3;
 
-    // Dimensionless weakly-informative prior covariance (matches R_k = W_eff(N_k)^2):
-    // keeps initial estimates regular while allowing real data to dominate within 1-2 probe triplets.
     for (uint32_t i = 0u; i < kMaxDim; ++i) {
         for (uint32_t j = 0u; j < kMaxDim; ++j) {
             cov_[i][j] = 0.0;
@@ -975,7 +961,6 @@ void OnlineUslIdentifier::RecomputeOptimalAndSd() noexcept {
 
     const uint32_t upper = (safe_upper_n_ >= 1u) ? safe_upper_n_ : 1u;
 
-    // Discrete optimization over fitted USL throughput C_hat(n) = W_eff(n) / z_hat(n).
     uint32_t best_n = std::min<uint32_t>(recommended_n_, upper);
     if (best_n < 1u) best_n = 1u;
     double best_c = -1.0;
@@ -998,7 +983,6 @@ void OnlineUslIdentifier::RecomputeOptimalAndSd() noexcept {
         }
     }
 
-    // Continuous scale-invariant estimate N* and Delta-method posterior SD(N*).
     if (physical_quad) {
         double n_cont = std::sqrt(psi[0] / psi[2]);
         double grad[kMaxDim]{};
@@ -1010,7 +994,6 @@ void OnlineUslIdentifier::RecomputeOptimalAndSd() noexcept {
             if (rad > 1e-12) {
                 const double s = std::sqrt(rad);
                 n_cont = -kappa + s;
-                // d(psi0 - kappa*psi1)/d(theta) = [1, -(n0 + kappa), n0^2 + 2*kappa*n0]
                 const double inv_2s_psi2 = 1.0 / (2.0 * s * psi[2]);
                 grad[0] = inv_2s_psi2;
                 grad[1] = -(n0 + kappa) * inv_2s_psi2;
@@ -1036,7 +1019,6 @@ void OnlineUslIdentifier::RecomputeOptimalAndSd() noexcept {
 
         const uint32_t distinct_arms = PopCount64Portable(seen_arms_mask_);
         if (sample_count_ >= 9u && distinct_arms >= 3u) {
-            // Unbiased Kalman innovation noise variance estimate sigma_T^2 = mean(e_k^2 / s_k).
             const double df = static_cast<double>(sample_count_ > dim_ ? (sample_count_ - dim_) : 1u);
             const double sigma2 = norm_innov_sq_sum_ / df;
             double quad_form = 0.0;
@@ -1113,14 +1095,12 @@ void OnlineUslIdentifier::RecordEpochTiming(uint32_t workers, double epoch_time)
         InitializePriorState(workers, epoch_time);
     }
 
-    // Track baseline epoch timing at current recommended concurrency for 8% cliff safety abort.
     if (workers == recommended_n_ || workers == probe_anchor_n_) {
         baseline_time_ = (baseline_time_ <= 0.0)
             ? epoch_time
             : (0.875 * baseline_time_ + 0.125 * epoch_time);
     } else if (workers > probe_anchor_n_ && baseline_time_ > 0.0 &&
                epoch_time > baseline_time_ * kCliffAbortRatio) {
-        // Hard cliff safety abort: cap concurrency strictly below the offending worker count.
         const uint32_t new_cap = (workers > 1u) ? (workers - 1u) : 1u;
         if (new_cap < safe_upper_n_) {
             safe_upper_n_ = new_cap;
@@ -1135,7 +1115,6 @@ void OnlineUslIdentifier::RecordEpochTiming(uint32_t workers, double epoch_time)
         seen_arms_mask_ |= (1ULL << (workers - 1u));
     }
 
-    // Centered Joseph-form Weighted RLS update (z_k = W_eff * T_k, R_k = W_eff^2).
     double phi[kMaxDim]{};
     BuildCenteredFeatures(workers, phi);
     const double w_eff = EffectiveWork(workers);
@@ -1161,7 +1140,6 @@ void OnlineUslIdentifier::RecordEpochTiming(uint32_t workers, double epoch_time)
     const double s_k = phi_p_phi + r_k;
     if (!(s_k > 0.0) || !std::isfinite(s_k)) return;
 
-    // Drift detection once converged: > 3 sigma residual streak re-opens identification.
     if (converged_ && sample_count_ > dim_) {
         const double df     = static_cast<double>(sample_count_ - dim_);
         const double sigma2 = norm_innov_sq_sum_ / df;
@@ -1184,8 +1162,6 @@ void OnlineUslIdentifier::RecordEpochTiming(uint32_t workers, double epoch_time)
         theta_[i] += gain[i] * innov;
     }
 
-    // Joseph-form covariance update: P_new = (I - K*phi^T) * P * (I - K*phi^T)^T + R_k * K * K^T.
-    // Guarantees numerical symmetry and positive semi-definiteness across arbitrary updates.
     double a_mat[kMaxDim][kMaxDim]{};
     for (uint32_t i = 0u; i < dim_; ++i) {
         for (uint32_t j = 0u; j < dim_; ++j) {
@@ -1221,7 +1197,6 @@ void OnlineUslIdentifier::RecordEpochTiming(uint32_t workers, double epoch_time)
     }
 
     ++sample_count_;
-    // Skip the very first sample's innovation from noise-variance sum (it anchored T1).
     if (sample_count_ > 1u) {
         norm_innov_sq_sum_ += (innov * innov) / s_k;
     }
@@ -1233,9 +1208,6 @@ int32_t ComputeSafeNormalWorkerCap(const CpuTopologyInfo& topo) {
     const uint32_t usl_opt = ComputeUslOptimalWorkers(topo);
     const bool asym = topo.is_hybrid_p_e || topo.is_asymmetric_l3 || topo.has_soc_lpe;
     if (asym && topo.perf_cpu_set_count >= 2u) {
-        // On hybrid P+E CPUs with real E-cores (e.g. 14700K 8P/16T+12E), cap P-core slots to
-        // physical P-cores - 1 (7) so Main Thread gets an uncontested physical P-core and excess
-        // normal workers spill cleanly onto E-cores instead of thrashing P-core SMT.
         const uint32_t perf_units = (topo.is_hybrid_p_e && topo.bg_phys_cores > 0u && topo.perf_phys_cores >= 2u)
             ? topo.perf_phys_cores
             : topo.perf_cpu_set_count;
@@ -1267,7 +1239,6 @@ WorkerCapRecommendation RecommendOptimalWorkers(const CpuTopologyInfo& topo,
         const uint32_t ccd_cap = (perf_logical > 1u) ? (perf_logical - 1u) : 1u;
         normal_cap = std::min<uint32_t>(normal_cap, ccd_cap);
     } else if (topo.is_hybrid_p_e) {
-        // Intel Hybrid P+E unified L3 empirical cap (e.g. Arrow Lake 8P+16E -> 7P + 9E = 16).
         normal_cap = std::min<uint32_t>(normal_cap, 16u);
     } else if (topo.max_l3_kb >= 65536u && logical <= 16u) {
         normal_cap = std::min<uint32_t>(normal_cap, 14u);
@@ -1352,7 +1323,7 @@ UINT WINAPI DetourGetDoubleClickTimeCached() noexcept {
                                std::memory_order_release);
     return v;
 }
-} // namespace
+}
 
 bool InstallGetDoubleClickTimeIatCache(uintptr_t host_base,
                                        uint32_t iat_rva,

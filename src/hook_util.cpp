@@ -15,10 +15,10 @@ namespace perf_hook {
 namespace {
 
 constexpr size_t kChunkSize               = 64 * 1024;
-constexpr size_t kChunkUnwindResv         = 16;  // Offset 0..15 reserved for 4-byte leaf UNWIND_INFO + 16B alignment
-constexpr size_t kLeafChunkUnwindResv     = 32;  // Offset 0..31 reserved for 20-byte exact leaf-wrapper UNWIND_INFO + 16B alignment
+constexpr size_t kChunkUnwindResv         = 16;
+constexpr size_t kLeafChunkUnwindResv     = 32;
 constexpr size_t kLeafWrapperStride       = 128;
-constexpr size_t kLeafWrapperCodeLen      = 0x6Fu; // 111 bytes (ENDBR64 + prolog + call + epilog + ret)
+constexpr size_t kLeafWrapperCodeLen      = 0x6Fu;
 constexpr size_t kMaxLeafWrappersPerChunk = (kChunkSize - kLeafChunkUnwindResv) / kLeafWrapperStride;
 constexpr size_t kMaxPoolChunks           = 64;
 constexpr size_t kMaxHooks                = 8192;
@@ -28,28 +28,19 @@ constexpr size_t kMaxColdChunkModules     = 32;
 constexpr unsigned char kEndbr64Bytes[4] = { 0xF3u, 0x0Fu, 0x1Eu, 0xFAu };
 constexpr unsigned char kLeafUnwindInfo[4] = { 0x01u, 0x00u, 0x00u, 0x00u };
 
-// Exact x64 UNWIND_INFO (20 bytes, 4-byte aligned at leaf-wrapper chunk offset 0) matching:
-//   +0x00: F3 0F 1E FA             endbr64       (4B)
-//   +0x04: 51                      push rcx      (end 0x05)
-//   +0x05: 52                      push rdx      (end 0x06)
-//   +0x06: 41 50                   push r8       (end 0x08)
-//   +0x08: 41 51                   push r9       (end 0x0A)
-//   +0x0A: 41 52                   push r10      (end 0x0C)
-//   +0x0C: 41 53                   push r11      (end 0x0E)
-//   +0x0E: 48 81 EC 88 00 00 00    sub rsp, 0x88 (end 0x15; total frame = 0xB8 = 23*8 bytes)
 constexpr unsigned char kLeafWrapperUnwindInfo[20] = {
-    0x01u,        // Version=1, Flags=0
-    0x15u,        // SizeOfProlog = 21 bytes
-    0x08u,        // CountOfCodes = 8 (2 slots UWOP_ALLOC_LARGE + 6 slots UWOP_PUSH_NONVOL)
-    0x00u,        // FrameRegister=0, FrameOffset=0
-    0x15u, 0x01u, // CodeOffset=0x15, UWOP_ALLOC_LARGE(1), OpInfo=0
-    0x11u, 0x00u, // Allocation size / 8 = 0x88 / 8 = 17 (0x0011)
-    0x0Eu, 0xB0u, // CodeOffset=0x0E, UWOP_PUSH_NONVOL(0), R11(11)
-    0x0Cu, 0xA0u, // CodeOffset=0x0C, UWOP_PUSH_NONVOL(0), R10(10)
-    0x0Au, 0x90u, // CodeOffset=0x0A, UWOP_PUSH_NONVOL(0), R9(9)
-    0x08u, 0x80u, // CodeOffset=0x08, UWOP_PUSH_NONVOL(0), R8(8)
-    0x06u, 0x20u, // CodeOffset=0x06, UWOP_PUSH_NONVOL(0), RDX(2)
-    0x05u, 0x10u  // CodeOffset=0x05, UWOP_PUSH_NONVOL(0), RCX(1)
+    0x01u,
+    0x15u,
+    0x08u,
+    0x00u,
+    0x15u, 0x01u,
+    0x11u, 0x00u,
+    0x0Eu, 0xB0u,
+    0x0Cu, 0xA0u,
+    0x0Au, 0x90u,
+    0x08u, 0x80u,
+    0x06u, 0x20u,
+    0x05u, 0x10u
 };
 
 using FnVirtualAlloc2 = PVOID(WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);
@@ -163,7 +154,6 @@ DWORD SelectWritableProtPreservingExec(uintptr_t addr, size_t len) noexcept {
     return PAGE_READWRITE;
 }
 
-// Direct kernel VirtualAlloc RAII scratch buffer (zero CRT heap / RtlpHeapLock contact).
 struct VirtualAllocScratch {
     uint8_t* ptr  = nullptr;
     size_t   size = 0;
@@ -227,10 +217,10 @@ struct PoolChunk {
     size_t            used               = 0;
     uintptr_t         anchor             = 0;
     bool              is_near            = false;
-    bool              is_wx_dual         = false; // rw_base(RW) != rx_base(RX), zero VirtualProtect flips
-    bool              is_rx              = false; // always true when is_wx_dual == true
+    bool              is_wx_dual         = false;
+    bool              is_rx              = false;
     bool              dirty_icache       = false;
-    bool              is_leaf_wrapper    = false; // dedicated chunk with exact leaf-wrapper UNWIND_INFO
+    bool              is_leaf_wrapper    = false;
     RUNTIME_FUNCTION  rt_func            = {};
     RUNTIME_FUNCTION* leaf_rt_funcs      = nullptr;
     uint32_t          leaf_rt_count      = 0;
@@ -244,7 +234,7 @@ PoolChunk  g_chunks[kMaxPoolChunks]{};
 size_t     g_chunk_count = 0;
 HookRecord   g_hooks[kMaxHooks]{};
 uint32_t     g_hook_owner_tid[kMaxHooks]{};
-uintptr_t    g_hook_entry_addr[kMaxHooks]{}; // Original pre-CET-shift entry address for UninstallPatchByTarget
+uintptr_t    g_hook_entry_addr[kMaxHooks]{};
 size_t       g_hook_count = 0;
 HookConflict g_conflicts[kMaxHookConflicts]{};
 size_t       g_conflict_stored = 0;
@@ -329,8 +319,7 @@ struct SuspendedThreads {
         if (capacity >= kMaxDynamicCap) return false;
         size_t new_cap = capacity * 2;
         if (new_cap > kMaxDynamicCap) new_cap = kMaxDynamicCap;
-        // Direct kernel VirtualAlloc instead of CRT/NT heap so already-suspended
-        // threads holding RtlpHeapLock can NEVER deadlock this growth path.
+        // Direct VirtualAlloc avoids RtlpHeapLock deadlock when suspended threads hold the CRT/NT heap lock.
         void* mem_h = VirtualAlloc(nullptr, new_cap * sizeof(HANDLE), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         if (!mem_h) return false;
         void* mem_t = VirtualAlloc(nullptr, new_cap * sizeof(DWORD), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -499,7 +488,6 @@ struct SuspendedThreads {
                     CONTEXT ctx{};
                     ctx.ContextFlags = CONTEXT_CONTROL;
                     if (!GetThreadContext(h, &ctx)) {
-                        // Fail-closed: only treat as clear if the thread is confirmed dead/exited.
                         DWORD exit_code = 0;
                         if (GetExitCodeThread(h, &exit_code) && exit_code != STILL_ACTIVE) {
                             CloseHandle(h);
@@ -596,7 +584,6 @@ unsigned char* TryVirtualAlloc2Near(uintptr_t min_addr, uintptr_t max_addr, size
     param.Type    = MemExtendedParameterAddressRequirements;
     param.Pointer = &req;
 
-    // Allocate strictly PAGE_READWRITE (W^X: never allocate permanent RWX!)
     void* p = fn(GetCurrentProcess(), nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, &param, 1);
     return reinterpret_cast<unsigned char*>(p);
 }
@@ -624,7 +611,6 @@ unsigned char* AllocNearRwRegion(uintptr_t anchor_addr, size_t region_size) {
         }
     }
 
-    // Fallback for Win7/older OS builds: VirtualQuery scan
     for (int dir = 0; dir < 2; ++dir) {
         uintptr_t cur = (dir == 0) ? ((anchor_addr + 0x04000000ULL) & ~(gran - 1))
                                    : ((anchor_addr > 0x04000000ULL) ? ((anchor_addr - 0x04000000ULL) & ~(gran - 1)) : min_addr);
@@ -667,10 +653,9 @@ unsigned char* AllocNearRwRegion(uintptr_t anchor_addr, size_t region_size) {
 
 bool EnsureChunkWritable(PoolChunk& c, bool threads_suspended) {
     if (!c.rx_base || !c.rw_base) return false;
-    // Dual-mapped W^X chunks always have a permanently writable rw_base alongside permanently RX rx_base.
     if (c.is_wx_dual) return true;
     if (!c.is_rx) return true;
-    // Win7 single-view fallback: never strip EXECUTE from a live chunk while other threads may be executing trampolines!
+    // Win7 single-view fallback: never strip EXECUTE while other threads may be executing trampolines.
     DWORD prot = (threads_suspended || g_hook_count == 0) ? PAGE_READWRITE : PAGE_EXECUTE_READWRITE;
     DWORD old_prot = 0;
     if (!VirtualProtect(c.rx_base, c.size, prot, &old_prot)) return false;
@@ -679,9 +664,7 @@ bool EnsureChunkWritable(PoolChunk& c, bool threads_suspended) {
     return true;
 }
 
-// Registers growable x64 RUNTIME_FUNCTION + UNWIND_INFO tables for any newly created chunks
-// or newly added leaf wrappers.
-// MUST ONLY be called when no other threads are suspended (acquires ntdll dynamic function table lock).
+// Must only be called when no threads are suspended (acquires ntdll dynamic function table lock).
 void RegisterPendingUnwindTablesLocked() noexcept {
     const auto& gft = eng::mem::GetGrowableFunctionTableApi();
     for (size_t i = 0; i < g_chunk_count; ++i) {
@@ -706,7 +689,6 @@ void RegisterPendingUnwindTablesLocked() noexcept {
                         c.leaf_rt_registered = c.leaf_rt_count;
                     }
                 } else {
-                    // Win7 fallback: register per-wrapper RUNTIME_FUNCTION via kernel32!RtlAddFunctionTable.
                     for (uint32_t j = 0u; j < c.leaf_rt_count; ++j) {
                         RtlAddFunctionTable(&c.leaf_rt_funcs[j], 1u, reinterpret_cast<DWORD64>(c.rx_base));
                     }
@@ -744,8 +726,6 @@ void RegisterPendingUnwindTablesLocked() noexcept {
     }
 }
 
-// Single-view chunk for legacy external callers (AllocNearStub / AllocNearStubForAnchor)
-// that write machine code directly into the returned address and execute at that same address.
 PoolChunk* AddSingleViewPoolChunk(uintptr_t anchor_addr, bool allow_far_fallback, bool threads_suspended) {
     if (g_chunk_count >= kMaxPoolChunks) return nullptr;
     unsigned char* p = nullptr;
@@ -761,7 +741,6 @@ PoolChunk* AddSingleViewPoolChunk(uintptr_t anchor_addr, bool allow_far_fallback
     }
     if (!p) return nullptr;
 
-    // Place valid 4-byte leaf UNWIND_INFO at offset 0 of the chunk (RVA = 0 relative to chunk base).
     memcpy(p, kLeafUnwindInfo, sizeof(kLeafUnwindInfo));
 
     PoolChunk& c = g_chunks[g_chunk_count++];
@@ -785,8 +764,6 @@ PoolChunk* AddSingleViewPoolChunk(uintptr_t anchor_addr, bool allow_far_fallback
     return &c;
 }
 
-// Dual-mapped W^X chunk (rw_base = PAGE_READWRITE, rx_base = PAGE_EXECUTE_READ near anchor)
-// with transparent Win7 single-view fallback when dual-mapping is unavailable.
 PoolChunk* AddDualPoolChunk(uintptr_t anchor_addr,
                             bool allow_far_fallback,
                             bool threads_suspended,
@@ -851,7 +828,7 @@ PoolChunk* AddDualPoolChunk(uintptr_t anchor_addr,
     c.anchor               = anchor_addr;
     c.is_near              = is_near;
     c.is_wx_dual           = map.wx_dual;
-    c.is_rx                = map.wx_dual; // RX view is already PAGE_EXECUTE_READ when wx_dual == true
+    c.is_rx                = map.wx_dual;
     c.dirty_icache         = map.wx_dual;
     c.is_leaf_wrapper      = is_leaf_wrapper;
     c.rt_func.BeginAddress = static_cast<DWORD>(c.used);
@@ -913,8 +890,6 @@ bool AllocDualCodeInternal(uintptr_t anchor_addr,
     if (out_is_near) *out_is_near = false;
     if (bytes == 0 || bytes > (kChunkSize - kChunkUnwindResv)) return false;
 
-    // Pass 1: prefer permanently dual-mapped W^X chunks (zero VirtualProtect ever!).
-    // Pass 2: reuse compatible single-view chunks (e.g. Win7 fallback) before creating a new chunk.
     for (int pass = 0; pass < 2; ++pass) {
         for (size_t i = 0; i < g_chunk_count; ++i) {
             PoolChunk& c = g_chunks[i];
@@ -997,8 +972,7 @@ bool RelocatePrologueToTrampoline(uintptr_t target_addr,
                                   size_t tramp_cap) {
     if (!tramp_rw || !tramp_rx_addr || tramp_cap < 4u + 14u) return false;
 
-    // Always emit Intel CET ENDBR64 (F3 0F 1E FA) at tramp[0..3] so indirect calls
-    // through *out_orig (g_orig_fn(...)) are 100% CET-IBT compliant.
+    // Prepend Intel CET ENDBR64 (F3 0F 1E FA) at tramp[0..3] so indirect calls via *out_orig are CET-IBT safe.
     memcpy(tramp_rw, kEndbr64Bytes, sizeof(kEndbr64Bytes));
 
     size_t src_pos = 0;
@@ -1038,8 +1012,7 @@ bool RelocatePrologueToTrampoline(uintptr_t target_addr,
             dst_pos += ins.len;
         } else if (ins.is_direct_call_rel32 || ins.is_direct_jmp_rel32) {
             if (ins.is_direct_call_rel32 && (src_pos + ins.len) < patch_len) {
-                // Fail-closed: an in-flight call's return address (target_addr + src_pos + ins.len)
-                // lies strictly inside the overwritten patch region (e.g. InlineAbs14) and would be torn on RET.
+                // Fail-closed: an in-flight call return address inside the overwritten patch region would be torn on RET.
                 return false;
             }
             const int64_t orig_tgt = static_cast<int64_t>(target_addr + src_pos + ins.len) +
@@ -1072,8 +1045,7 @@ bool RelocatePrologueToTrampoline(uintptr_t target_addr,
         src_pos += ins.len;
     }
 
-    // Prefer a 5-byte direct E9 rel32 return jump back into the host function body:
-    // direct branches never trigger Intel CET-IBT #CP faults on mid-function targets and save 9 bytes.
+    // Prefer 5-byte E9 rel32 return jump: direct branches never trigger CET-IBT #CP faults on mid-function targets.
     const uintptr_t ret_target   = target_addr + patch_len;
     const uintptr_t ret_jmp_addr = tramp_rx_addr + dst_pos;
     if (FitsRel32(ret_jmp_addr + 5u, ret_target)) {
@@ -1100,7 +1072,6 @@ void WritePatchedBytes(unsigned char* target, const unsigned char* patch, size_t
             }
         }
     } else if (len <= 16u && ((addr & 0x0Fu) + len) <= 16u && HasCmpXchg16b()) {
-        // Atomic 16-byte LOCK CMPXCHG16B covering aligned 16B slot (same page as target).
         const uintptr_t base16 = addr & ~uintptr_t(0x0Fu);
         const size_t    off16  = static_cast<size_t>(addr - base16);
         auto* slot128 = reinterpret_cast<volatile LONG64*>(base16);
@@ -1193,8 +1164,6 @@ bool SealNearPoolLocked() {
     return all_ok;
 }
 
-// Zero-heap, zero-loader-lock PE64 .pdata + UNW_FLAG_CHAININFO cold-chunk verifier.
-
 struct MappedPePdataInfo {
     uintptr_t               mod_base      = 0;
     uint32_t                size_of_image = 0;
@@ -1230,7 +1199,7 @@ uint32_t ResolvePdataPrimaryBeginSafe(uintptr_t mod_base,
             const uint8_t version   = static_cast<uint8_t>(ver_flags & 0x07u);
             const uint8_t flags     = static_cast<uint8_t>((ver_flags >> 3) & 0x1Fu);
             if (version != 1u && version != 2u) break;
-            if ((flags & 0x04u) == 0u) break; // UNW_FLAG_CHAININFO
+            if ((flags & 0x04u) == 0u) break;
 
             const uint32_t code_count = ui[2];
             const uint32_t chain_off  = 4u + (((code_count + 1u) & ~1u) * 2u);
@@ -1513,12 +1482,12 @@ bool CheckColdChunkListForInbound(const MappedPePdataInfo& pe_info,
         uint8_t* code = stack_scratch;
         if (span > stack_scratch_cap) {
             if (dyn_scratch.size < span && !dyn_scratch.Alloc(span)) {
-                return true; // Fail-closed if unable to verify cold chunk
+                return true;
             }
             code = dyn_scratch.ptr;
         }
         if (!SafeReadBytes(pe_info.mod_base + e.begin_rva, code, span)) {
-            return true; // Fail-closed on unreadable cold chunk
+            return true;
         }
 
         size_t coff = 0u;
@@ -1560,7 +1529,7 @@ bool ColdChunksHaveInboundBranch(const MappedPePdataInfo& pe_info,
         RegistryLockGuard lock;
         const ModuleColdChunkCache* cache = GetOrBuildColdChunkCacheLocked(pe_info);
         if (!cache) {
-            return true; // Fail-closed if .pdata cache build failed
+            return true;
         }
         if (cache->count == 0u || !cache->entries) {
             return false;
@@ -1582,7 +1551,6 @@ bool ColdChunksHaveInboundBranch(const MappedPePdataInfo& pe_info,
             ++it;
         }
         if (overflowed_local) {
-            // Rare function with >64 cold chunks: verify directly while holding the cache stable.
             const ColdChunkEntry* first = std::lower_bound(
                 beg, end, pe_info.primary_begin,
                 [](const ColdChunkEntry& e, uint32_t key) noexcept {
@@ -1638,7 +1606,6 @@ bool InstallInlineAutoInternal(const char* name,
             if (!local_guard.EnsureRipNotInRange(patch_addr, max_possible_len, true)) return false;
         }
 
-        // +4 for leading ENDBR64 in trampoline + 32 slack
         const size_t tramp_cap = max_possible_len + 36u;
         bool is_near = false;
         unsigned char* stub_rw = nullptr;
@@ -1739,7 +1706,7 @@ bool InstallInlineAutoInternal(const char* name,
     return committed_ok;
 }
 
-} // namespace
+}
 
 bool SafeReadBytes(uintptr_t addr, void* out, size_t len) {
     if (!addr || !out || len == 0) return false;
@@ -2002,17 +1969,34 @@ bool SwapPtrSlotLocked(uintptr_t slot_addr,
     auto* slot = reinterpret_cast<void* volatile*>(slot_addr);
     void* prev = nullptr;
     bool swapped = false;
+    void* const saved_out = out_prev ? *out_prev : nullptr;
     if (expected_cur != nullptr) {
+        if (out_prev) {
+            *out_prev = expected_cur;
+            MemoryBarrier();
+        }
         prev = InterlockedCompareExchangePointer(slot, new_ptr, expected_cur);
         swapped = (prev == expected_cur);
+        if (!swapped && out_prev) *out_prev = prev;
     } else {
-        prev = InterlockedExchangePointer(slot, new_ptr);
-        swapped = true;
+        void* cur = *slot;
+        for (int attempt = 0; attempt < 64; ++attempt) {
+            if (out_prev) {
+                *out_prev = cur;
+                MemoryBarrier();
+            }
+            prev = InterlockedCompareExchangePointer(slot, new_ptr, cur);
+            if (prev == cur) {
+                swapped = true;
+                break;
+            }
+            cur = prev;
+        }
+        if (!swapped && out_prev) *out_prev = saved_out;
     }
     if (swapped && InHookBatchLocked()) g_batch_has_writes = true;
     DWORD tmp = 0;
     VirtualProtect(reinterpret_cast<void*>(slot_addr), sizeof(void*), old_prot, &tmp);
-    if (out_prev) *out_prev = prev;
     return swapped;
 }
 
@@ -2129,7 +2113,6 @@ bool InstallHookNear5(const char* name,
             return false;
         }
 
-        // +4 for leading ENDBR64 in trampoline + 32 slack; allow_far_fallback=false avoids leaking 64KB far chunks!
         const size_t tramp_cap = actual_near_len + 36u;
         bool is_near = false;
         unsigned char* relay_rw = nullptr;
@@ -2264,7 +2247,6 @@ bool InstallInlineAuto(const char* name,
     if (out_used_near5) *out_used_near5 = false;
     if (!target_addr || !detour_fn || !out_orig) return false;
 
-    // Detect leading Intel CET ENDBR64 (F3 0F 1E FA) and shift patch site to target_addr + 4.
     uint8_t hdr[4]{};
     uintptr_t patch_addr = target_addr;
     if (SafeReadBytes(target_addr, hdr, sizeof(hdr))) {
@@ -2305,7 +2287,6 @@ bool InstallInlineVerified(const char* name,
     if (out_used_near5) *out_used_near5 = false;
     if (!target_addr || !detour_fn || !out_orig) return false;
 
-    // Zero-heap, zero-loader-lock PE64 .pdata probe (resolves exact primary span & PGO cold chunks).
     MappedPePdataInfo pe_info{};
     QueryMappedPePdataForTarget(target_addr, pe_info);
 
@@ -2319,7 +2300,6 @@ bool InstallInlineVerified(const char* name,
     }
     if (read_len > 65536u) read_len = 65536u;
 
-    // Zero CRT heap contact: stack buffer up to 4096 B, direct kernel VirtualAlloc RAII guard above 4096 B.
     uint8_t stack_buf[4096]{};
     VirtualAllocScratch dyn_buf;
     uint8_t* bytes = stack_buf;
@@ -2336,7 +2316,6 @@ bool InstallInlineVerified(const char* name,
         if (!SafeReadBytes(target_addr, bytes, read_len)) return false;
     }
 
-    // Shift past leading Intel CET ENDBR64 (F3 0F 1E FA) / ENDBR32 if present.
     const size_t cet_off = sig_x64::ResolveCetSafePatchOffset(bytes, read_len);
     if (read_len <= cet_off || (read_len - cet_off) < 5u) return false;
 
@@ -2349,7 +2328,6 @@ bool InstallInlineVerified(const char* name,
 
     uint8_t cold_scratch[2048]{};
 
-    // Check near_len (5B) first; only verify and attempt abs_len (14B) if near-5 verification or install fails.
     size_t near_len = 0u;
     if (sig_x64::VerifySafeProloguePatch(eff_bytes, eff_len, 5u, allow_relocatable, near_len)) {
         if (HasPrologueCallTear(eff_bytes, near_len) ||
@@ -2413,7 +2391,7 @@ void UninstallAllHooks() {
 }
 
 bool WaitForHooksQuiescent(uint32_t grace_ms) {
-    // WARNING: Must NOT be called inside DllMain!
+    // WARNING: Must NOT be called inside DllMain.
     FlushProcessWriteBuffers();
     const uint32_t bounded_ms = (grace_ms > 5000u) ? 5000u : grace_ms;
     if (bounded_ms > 0u) {
@@ -2469,8 +2447,6 @@ void PatchTransaction::Rollback() {
     committed_ = true;
 }
 
-// RAII ShadowVTableHook (clones from orig_vtable - 1 to preserve MSVC RTTI COL).
-
 ShadowVTableHook::~ShadowVTableHook() noexcept {
     Detach(false);
 }
@@ -2490,10 +2466,9 @@ bool ShadowVTableHook::Attach(void* obj_instance, size_t slot_count) noexcept {
     if (!mem) return false;
 
     auto** shadow_buf = reinterpret_cast<void**>(mem);
-    // Clone starting at (orig_vtable - 1) so shadow_buf[0] preserves MSVC RTTICompleteObjectLocator*.
+    // Clone from (orig_vtable - 1) so shadow_buf[0] preserves MSVC RTTICompleteObjectLocator*.
     const uintptr_t src_addr = reinterpret_cast<uintptr_t>(orig_vt - 1);
     if (!SafeReadBytes(src_addr, shadow_buf, total_bytes)) {
-        // Fallback if vtable[-1] is unmapped (e.g. /GR- synthetic vtable at page start): copy slots only.
         shadow_buf[0] = nullptr;
         if (!SafeReadBytes(reinterpret_cast<uintptr_t>(orig_vt), shadow_buf + 1, slot_count * sizeof(void*))) {
             VirtualFree(mem, 0, MEM_RELEASE);
@@ -2712,27 +2687,22 @@ uintptr_t EmitLtcgSafeLeafWrapper(uintptr_t target_detour, uintptr_t anchor_addr
     unsigned char* p = chosen->rw_base + slot_off;
     unsigned char* const start_rw = p;
 
-    // Entry RSP % 16 == 8.
-    // +0x00: ENDBR64 (4B, CET-IBT landing pad for indirect jumps from near relays)
-    // +0x04: push rcx..r11 (6*8 = 48B -> RSP % 16 == 8)
-    // +0x0E: sub rsp, 0x88 (136B -> RSP % 16 == 0, total frame = 0xB8 = 23*8 bytes)
-    // [rsp+0x00..0x1F]: 32B Win64 shadow space; [rsp+0x20..0x7F]: 6*16B XMM0..5 save area.
     static constexpr uint8_t kProlog[] = {
-        0xF3u, 0x0Fu, 0x1Eu, 0xFAu,                      // endbr64
-        0x51u,                                           // push rcx
-        0x52u,                                           // push rdx
-        0x41u, 0x50u,                                    // push r8
-        0x41u, 0x51u,                                    // push r9
-        0x41u, 0x52u,                                    // push r10
-        0x41u, 0x53u,                                    // push r11
-        0x48u, 0x81u, 0xECu, 0x88u, 0x00u, 0x00u, 0x00u, // sub  rsp, 0x88
-        0x0Fu, 0x11u, 0x44u, 0x24u, 0x20u,               // movups [rsp+0x20], xmm0
-        0x0Fu, 0x11u, 0x4Cu, 0x24u, 0x30u,               // movups [rsp+0x30], xmm1
-        0x0Fu, 0x11u, 0x54u, 0x24u, 0x40u,               // movups [rsp+0x40], xmm2
-        0x0Fu, 0x11u, 0x5Cu, 0x24u, 0x50u,               // movups [rsp+0x50], xmm3
-        0x0Fu, 0x11u, 0x64u, 0x24u, 0x60u,               // movups [rsp+0x60], xmm4
-        0x0Fu, 0x11u, 0x6Cu, 0x24u, 0x70u,               // movups [rsp+0x70], xmm5
-        0x48u, 0xB8u                                     // mov  rax, imm64
+        0xF3u, 0x0Fu, 0x1Eu, 0xFAu,
+        0x51u,
+        0x52u,
+        0x41u, 0x50u,
+        0x41u, 0x51u,
+        0x41u, 0x52u,
+        0x41u, 0x53u,
+        0x48u, 0x81u, 0xECu, 0x88u, 0x00u, 0x00u, 0x00u,
+        0x0Fu, 0x11u, 0x44u, 0x24u, 0x20u,
+        0x0Fu, 0x11u, 0x4Cu, 0x24u, 0x30u,
+        0x0Fu, 0x11u, 0x54u, 0x24u, 0x40u,
+        0x0Fu, 0x11u, 0x5Cu, 0x24u, 0x50u,
+        0x0Fu, 0x11u, 0x64u, 0x24u, 0x60u,
+        0x0Fu, 0x11u, 0x6Cu, 0x24u, 0x70u,
+        0x48u, 0xB8u
     };
     memcpy(p, kProlog, sizeof(kProlog));
     p += sizeof(kProlog);
@@ -2742,21 +2712,21 @@ uintptr_t EmitLtcgSafeLeafWrapper(uintptr_t target_detour, uintptr_t anchor_addr
     p += 8u;
 
     static constexpr uint8_t kEpilog[] = {
-        0xFFu, 0xD0u,                                    // call rax (return value in rax)
-        0x0Fu, 0x10u, 0x6Cu, 0x24u, 0x70u,               // movups xmm5, [rsp+0x70]
-        0x0Fu, 0x10u, 0x64u, 0x24u, 0x60u,               // movups xmm4, [rsp+0x60]
-        0x0Fu, 0x10u, 0x5Cu, 0x24u, 0x50u,               // movups xmm3, [rsp+0x50]
-        0x0Fu, 0x10u, 0x54u, 0x24u, 0x40u,               // movups xmm2, [rsp+0x40]
-        0x0Fu, 0x10u, 0x4Cu, 0x24u, 0x30u,               // movups xmm1, [rsp+0x30]
-        0x0Fu, 0x10u, 0x44u, 0x24u, 0x20u,               // movups xmm0, [rsp+0x20]
-        0x48u, 0x81u, 0xC4u, 0x88u, 0x00u, 0x00u, 0x00u, // add  rsp, 0x88
-        0x41u, 0x5Bu,                                    // pop  r11
-        0x41u, 0x5Au,                                    // pop  r10
-        0x41u, 0x59u,                                    // pop  r9
-        0x41u, 0x58u,                                    // pop  r8
-        0x5Au,                                           // pop  rdx
-        0x59u,                                           // pop  rcx
-        0xC3u                                            // ret
+        0xFFu, 0xD0u,
+        0x0Fu, 0x10u, 0x6Cu, 0x24u, 0x70u,
+        0x0Fu, 0x10u, 0x64u, 0x24u, 0x60u,
+        0x0Fu, 0x10u, 0x5Cu, 0x24u, 0x50u,
+        0x0Fu, 0x10u, 0x54u, 0x24u, 0x40u,
+        0x0Fu, 0x10u, 0x4Cu, 0x24u, 0x30u,
+        0x0Fu, 0x10u, 0x44u, 0x24u, 0x20u,
+        0x48u, 0x81u, 0xC4u, 0x88u, 0x00u, 0x00u, 0x00u,
+        0x41u, 0x5Bu,
+        0x41u, 0x5Au,
+        0x41u, 0x59u,
+        0x41u, 0x58u,
+        0x5Au,
+        0x59u,
+        0xC3u
     };
     memcpy(p, kEpilog, sizeof(kEpilog));
     p += sizeof(kEpilog);
@@ -2768,7 +2738,7 @@ uintptr_t EmitLtcgSafeLeafWrapper(uintptr_t target_detour, uintptr_t anchor_addr
     RUNTIME_FUNCTION& rf = chosen->leaf_rt_funcs[slot_idx];
     rf.BeginAddress = static_cast<DWORD>(slot_off);
     rf.EndAddress   = static_cast<DWORD>(slot_off + kLeafWrapperCodeLen);
-    rf.UnwindData   = 0u; // Shared 20-byte kLeafWrapperUnwindInfo at chunk offset 0
+    rf.UnwindData   = 0u;
     MemoryBarrier();
 
     const size_t prev_used = chosen->used;

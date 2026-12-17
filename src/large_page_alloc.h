@@ -24,7 +24,7 @@ inline bool IsPowerOfTwoSize(size_t v) noexcept {
     return v != 0u && (v & (v - 1u)) == 0u;
 }
 
-} // namespace detail
+}
 
 inline bool TryEnableLockMemoryPrivilege() noexcept {
     if (detail::g_lp_probe_state.load(std::memory_order_acquire) == 2) {
@@ -196,4 +196,4 @@ private:
 
 static_assert(alignof(LargePageBuffer) <= 8u, "LargePageBuffer alignment must not exceed 8");
 
-} // namespace engine_core
+}

@@ -1,5 +1,4 @@
 #pragma once
-// Stack-overflow-safe UnhandledExceptionFilter MiniDump handler using a pre-created standby thread.
 
 #include <cstdint>
 
@@ -9,7 +8,7 @@ struct CrashDumpConfig {
     const wchar_t* dump_dir       = nullptr;
     const wchar_t* file_prefix    = L"crash";
     const char*    log_path       = nullptr;
-    uint32_t       minidump_type  = 0u; // 0 => MiniDumpNormal|WithDataSegs|WithIndirectlyReferencedMemory|WithThreadInfo
+    uint32_t       minidump_type  = 0u;
     bool           chain_previous = true;
 };
 
@@ -20,4 +19,4 @@ void UninstallCrashDumpHandler(bool process_terminating = false) noexcept;
 
 bool IsCrashDumpHandlerInstalled() noexcept;
 
-} // namespace eng::diag
+}

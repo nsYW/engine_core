@@ -47,11 +47,10 @@ struct HookStats {
 
 bool InitNearPool(uintptr_t anchor_addr);
 
-// Caller MUST call SealNearPool() (or InstallRawNear5Jump, which seals automatically) before executing the stub.
+// Caller must call SealNearPool() (or InstallRawNear5Jump) before executing the returned stub.
 void* AllocNearStub(size_t bytes);
 void* AllocNearStubForAnchor(uintptr_t anchor_addr, size_t bytes, bool* out_is_near = nullptr);
 
-// Enforces W^X: seals all near trampoline/stub chunks to PAGE_EXECUTE_READ + FlushInstructionCache.
 bool SealNearPool();
 
 void BeginHookBatch();
@@ -110,24 +109,19 @@ bool InstallPtrSlotPatch(const char* name,
                          void** out_orig,
                          bool pinned_permanent = false);
 
-// Atomically swaps (or CAS-restores when expected_cur != nullptr) a pointer slot under the unified registry lock,
-// preventing concurrent VirtualProtect page-protection races on shared IAT/vtable pages.
 bool SwapPtrSlotLocked(uintptr_t slot_addr,
                        void* new_ptr,
                        void* expected_cur,
                        void** out_prev = nullptr) noexcept;
 
-// SEH-safe PE64 IAT slot lookup by DLL name (case-insensitive) and exact export name. Returns 0 if not found.
 uintptr_t ResolveIatSlotSafe(uintptr_t module_base,
                              const char* dll_name_ci,
                              const char* func_name);
 
-// SEH-safe PE64 Delay-Import (.didat) IAT slot lookup by DLL name (case-insensitive) and exact export name.
 uintptr_t ResolveDelayIatSlotSafe(uintptr_t module_base,
                                   const char* dll_name_ci,
                                   const char* func_name);
 
-// High-level atomic IAT hook backed by PatchRegistry (PatchTransaction rollback safe).
 bool InstallIatHook(const char* name,
                     uintptr_t module_base,
                     const char* dll_name_ci,
@@ -145,9 +139,6 @@ bool InstallInlineAuto(const char* name,
                        bool* out_used_near5 = nullptr,
                        bool pinned_permanent = false);
 
-// Fail-closed verified inline hook: zero-heap SEH-reads up to min(fn_size ? fn_size : .pdata_or_256, 65536) bytes,
-// skips leading Intel CET ENDBR64 (F3 0F 1E FA), checks E8 return-address tear + primary/cold-chunk inbound branches,
-// and forwards verified lengths to InstallInlineAuto.
 bool InstallInlineVerified(const char* name,
                            uintptr_t target_addr,
                            size_t fn_size,
@@ -161,11 +152,9 @@ bool UninstallPatchByTarget(uintptr_t target_addr);
 
 void UninstallAllHooks();
 
-// Unregisters dynamic x64 growable unwind tables on clean unload (no-op when process_terminating == true).
 void ShutdownNearPool(bool process_terminating = false);
 
-// Flushes process-wide write buffers and waits a bounded grace period so threads observe unhooked state.
-// WARNING: NEVER call inside DllMain (OS Loader Lock / FlushProcessWriteBuffers / Sleep deadlock hazard).
+// WARNING: NEVER call inside DllMain (OS Loader Lock / FlushProcessWriteBuffers / Sleep deadlock).
 bool WaitForHooksQuiescent(uint32_t grace_ms = 20);
 
 class PatchTransaction {
@@ -186,8 +175,6 @@ private:
     bool     committed_   = false;
 };
 
-// RAII per-instance Shadow VTable hook: clones from (orig_vtable - 1) so MSVC x64 RTTICompleteObjectLocator
-// at vtable[-1] is preserved for dynamic_cast/typeid, and atomically swaps the object's vptr.
 class ShadowVTableHook {
 public:
     ShadowVTableHook() noexcept = default;
@@ -209,7 +196,7 @@ public:
 private:
     void*  instance_     = nullptr;
     void** orig_vtable_  = nullptr;
-    void** shadow_alloc_ = nullptr; // shadow_alloc_[0] = orig_vtable_[-1] (RTTI COL), shadow_alloc_[1..] = vtable slots
+    void** shadow_alloc_ = nullptr;
     size_t slot_count_   = 0;
     bool   attached_     = false;
 };
@@ -220,10 +207,8 @@ bool GetHookConflict(size_t index, HookConflict* out);
 
 uint32_t GetNearPoolProtectionForTest();
 
-// Diagnostic helper: verifies near-anchor allocation + W^X PAGE_EXECUTE_READ transition and frees the test page.
 bool ProbeNearPoolWxForAnchor(uintptr_t anchor_addr, bool* out_is_near = nullptr);
 
-// Emits a 5-byte RIP-relative JMP (E9 rel32) at dst targeting target. Returns false if out of +-2 GiB range.
 inline bool EmitRel32Jmp(uint8_t* dst, uintptr_t target) noexcept {
     if (!dst) return false;
     const int64_t disp = static_cast<int64_t>(target) -
@@ -235,7 +220,6 @@ inline bool EmitRel32Jmp(uint8_t* dst, uintptr_t target) noexcept {
     return true;
 }
 
-// Emits a 6-byte RIP-relative Jcc (0F <jcc_opcode2> rel32, e.g. 0x84 je / 0x85 jne / 0x8E jle) at dst.
 inline bool EmitRel32Jcc(uint8_t* dst, uint8_t jcc_opcode2, uintptr_t target) noexcept {
     if (!dst) return false;
     const int64_t disp = static_cast<int64_t>(target) -
@@ -248,8 +232,6 @@ inline bool EmitRel32Jcc(uint8_t* dst, uint8_t jcc_opcode2, uintptr_t target) no
     return true;
 }
 
-// W^X near-pool leaf wrapper (<=4 reg args, RAX return): prepends CET ENDBR64, saves volatile
-// {rcx..r11, xmm0..5} with 16-byte RSP alignment + shadow space, and registers exact x64 UNWIND_INFO.
 uintptr_t EmitLtcgSafeLeafWrapper(uintptr_t target_detour, uintptr_t anchor_addr = 0u) noexcept;
 
 template <typename DetourFn, typename OrigFn = DetourFn>

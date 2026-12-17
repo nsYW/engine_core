@@ -130,7 +130,7 @@ inline bool ResolveIoRingApi(IoRingApi& out) noexcept {
     return out.Complete();
 }
 
-} // namespace detail
+}
 
 class IoRingBatchReader {
 public:
@@ -519,4 +519,4 @@ private:
 
 static_assert(alignof(IoRingBatchReader) <= 8u, "IoRingBatchReader alignment must not exceed 8");
 
-} // namespace engine_core
+}

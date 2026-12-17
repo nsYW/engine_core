@@ -15,7 +15,6 @@ __forceinline bool IsDeterministicMxcsr(uint32_t mxcsr) noexcept {
     return (mxcsr & kMxcsrControlMask) == kMxcsrCanonicalCtrl;
 }
 
-// Single-branch hot-path check: returns true if MXCSR was drifted and had to be repaired.
 __forceinline bool EnsureDeterministicMxcsr() noexcept {
     const uint32_t cur = _mm_getcsr();
     if ((cur & kMxcsrControlMask) == kMxcsrCanonicalCtrl) {

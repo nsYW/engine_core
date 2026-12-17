@@ -19,7 +19,6 @@ using FnGetCommandLineW        = LPWSTR(WINAPI*)();
 using FnGetCommandLineA        = LPSTR(WINAPI*)();
 using FnNtQuerySystemInfo      = NTSTATUS(NTAPI*)(SYSTEM_INFORMATION_CLASS, PVOID, ULONG, PULONG);
 
-// 0=unarmed, 1=arming, 2=armed, 3=fired
 std::atomic<uint32_t>                g_arm_state{0u};
 std::atomic<DeferredStartupCallback> g_cb{nullptr};
 std::atomic<void*>                   g_cb_ctx{nullptr};
@@ -36,8 +35,7 @@ std::atomic<bool>                    g_call1_returned{false};
 std::atomic<bool>                    g_cancel_requested{false};
 std::atomic<bool>                    g_fired{false};
 
-// Loader-lock-safe thread counter via ntdll!NtQuerySystemInformation(SystemProcessInformation)
-// with direct VirtualAlloc scratch (avoids CreateToolhelp32Snapshot inside DllMain).
+// Loader-lock-safe thread count via NtQuerySystemInformation + VirtualAlloc (avoids CreateToolhelp32Snapshot in DllMain).
 uint32_t CountCurrentProcessThreads() noexcept {
     HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
     if (!ntdll) return 0u;
@@ -91,9 +89,7 @@ bool IsEarlyProcessStartup(bool has_dynamic_crt, bool has_steamstub_bind) noexce
     if (!GetProcessTimes(GetCurrentProcess(), &ft_create, &ft_exit, &ft_kernel, &ft_user)) {
         return true;
     }
-    // 80 ms in 100-ns FILETIME ticks (immune to slow >5s cold boots / AV scans in DllMain).
     constexpr uint64_t kMaxEarlyUserTime100ns        = 800000ULL;
-    // 20 ms window covering Steam/Epic Overlay or Wine/Proton helper threads spawned during DllMain.
     constexpr uint64_t kMaxOverlayEarlyUserTime100ns = 200000ULL;
     const uint64_t user_100ns =
         (static_cast<uint64_t>(ft_user.dwHighDateTime) << 32) | ft_user.dwLowDateTime;
@@ -102,7 +98,6 @@ bool IsEarlyProcessStartup(bool has_dynamic_crt, bool has_steamstub_bind) noexce
     }
     const uint32_t thread_count = CountCurrentProcessThreads();
     if (thread_count == 0u || thread_count == 1u) {
-        // Query unavailable or pure single-thread startup within 80 ms user CPU time.
         return true;
     }
     if (user_100ns < kMaxOverlayEarlyUserTime100ns) {
@@ -133,7 +128,6 @@ DWORD WINAPI DeferredAsyncFireProc(LPVOID raw_param) {
         VirtualFree(param, 0, MEM_RELEASE);
     }
 
-    // Wait for DetourGetStartupInfoW to finish invoking original GetStartupInfoW and return.
     uint32_t spin = 0u;
     while (!g_call1_returned.load(std::memory_order_acquire)) {
         if (g_cancel_requested.load(std::memory_order_acquire)) {
@@ -144,8 +138,6 @@ DWORD WINAPI DeferredAsyncFireProc(LPVOID raw_param) {
         SwitchToThread();
     }
 
-    // Observe main-thread user CPU time advancing past __acrt_initialize_stdio -> _initterm_e/_initterm
-    // with cooperative SwitchToThread yields (no blind Sleep(1) race; abortable on cancellation).
     if (hMain) {
         FILETIME c0{}, e0{}, k0{}, u0{};
         const bool have_t0 = (GetThreadTimes(hMain, &c0, &e0, &k0, &u0) != FALSE);
@@ -213,9 +205,7 @@ VOID WINAPI DetourGetStartupInfoW(LPSTARTUPINFOW lpStartupInfo) {
 
     if (should_fire) {
         if (g_async_fire_on_call1.load(std::memory_order_acquire)) {
-            // Rare CUI /MT fallback without GetEnvironmentStringsW / GetCommandLine*:
-            // NEVER run heavy init synchronously on Call #1 (inside __acrt_initialize_stdio).
-            // OS Loader Lock is already released here, so offloading to a 1-shot thread is safe.
+            // Never run heavy init synchronously inside __acrt_initialize_stdio; Loader Lock is released here so 1-shot thread is safe.
             auto* param = reinterpret_cast<AsyncCuiFallbackParam*>(
                 VirtualAlloc(nullptr, sizeof(AsyncCuiFallbackParam), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
             if (param) {
@@ -234,7 +224,6 @@ VOID WINAPI DetourGetStartupInfoW(LPSTARTUPINFOW lpStartupInfo) {
                     if (param->main_thread_dup) CloseHandle(param->main_thread_dup);
                     VirtualFree(param, 0, MEM_RELEASE);
                 }
-                // Fail-closed: mark fired without blocking CRT init if thread creation fails.
                 g_cb.store(nullptr, std::memory_order_release);
                 g_cb_ctx.store(nullptr, std::memory_order_release);
                 g_arm_state.store(3u, std::memory_order_release);
@@ -388,7 +377,7 @@ bool QueryHostStartupLayoutInternal(uintptr_t host_base,
     return pe_ok;
 }
 
-} // namespace
+}
 
 bool QueryHostStartupLayout(uintptr_t host_base, HostStartupLayout& out_layout) noexcept {
     bool has_steamstub_bind = false;
@@ -418,7 +407,7 @@ bool ScheduleDeferredStartup(DeferredStartupCallback cb, void* user_ctx) noexcep
         return true;
     }
 
-    // Pin the current module so our 1-shot IAT detour can never be unmapped before firing.
+    // Pin current module so the 1-shot IAT detour can never be unmapped before firing.
     HMODULE hSelf = nullptr;
     GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
                        reinterpret_cast<LPCSTR>(&DetourGetStartupInfoW), &hSelf);
@@ -439,7 +428,6 @@ bool ScheduleDeferredStartup(DeferredStartupCallback cb, void* user_ctx) noexcep
                                     g_orig_get_env_strings_w)) {
             return true;
         }
-        // Secondary synchronous CUI /MT post-CRT anchors: GetCommandLineW / GetCommandLineA.
         const uintptr_t cmdw_slot = ResolveIatSlotFromList(
             host_base, kEnvDlls, sizeof(kEnvDlls) / sizeof(kEnvDlls[0]), "GetCommandLineW");
         if (TryArmSingleShotIatHook(cmdw_slot,
@@ -467,7 +455,6 @@ bool ScheduleDeferredStartup(DeferredStartupCallback cb, void* user_ctx) noexcep
         host_base, kProcThreadDlls, sizeof(kProcThreadDlls) / sizeof(kProcThreadDlls[0]), "GetStartupInfoW");
     if (!slot) {
         if (forbid_sync_fire) {
-            // Static /MT CUI or SteamStub (.bind) packed host with unavailable IAT: never run synchronously inside DllMain.
             g_cb.store(nullptr, std::memory_order_release);
             g_cb_ctx.store(nullptr, std::memory_order_release);
             g_arm_state.store(0u, std::memory_order_release);
@@ -540,7 +527,7 @@ void CancelDeferredStartup() noexcept {
             orig = g_orig_get_cmd_line_a.load(std::memory_order_acquire);
         }
         if (orig) {
-            // CAS-restore only when slot still holds our detour (never clobber chained hooks).
+            // CAS-restore only if slot still holds our detour (never clobber chained hooks).
             perf_hook::SwapPtrSlotLocked(slot, orig, expected_detour, nullptr);
         }
     }
@@ -553,4 +540,4 @@ bool HasDeferredStartupFired() noexcept {
     return g_fired.load(std::memory_order_acquire);
 }
 
-} // namespace eng::startup
+}

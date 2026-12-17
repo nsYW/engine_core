@@ -35,9 +35,9 @@ SRWLOCK          g_install_lock = SRWLOCK_INIT;
 std::atomic<bool> g_installed{false};
 std::atomic_flag  g_dump_triggered = ATOMIC_FLAG_INIT;
 
-HANDLE                       g_crash_event   = nullptr; // Auto-reset: wakes standby thread
-HANDLE                       g_stop_event    = nullptr; // Manual-reset: stops standby thread cleanly
-HANDLE                       g_done_event    = nullptr; // Manual-reset: signals dump completion to crashing thread
+HANDLE                       g_crash_event   = nullptr;
+HANDLE                       g_stop_event    = nullptr;
+HANDLE                       g_done_event    = nullptr;
 HANDLE                            g_worker_thread = nullptr;
 LPTOP_LEVEL_EXCEPTION_FILTER      g_prev_filter   = nullptr;
 HMODULE                           g_dbghelp_mod   = nullptr;
@@ -49,7 +49,6 @@ char     g_log_path[kLogCap]{};
 uint32_t g_minidump_type  = 0u;
 bool     g_chain_previous = true;
 
-// Written once by the crashing thread under g_dump_triggered single-shot guard before SetEvent(g_crash_event).
 struct CrashContext {
     DWORD               crash_tid = 0u;
     DWORD               exc_code  = 0u;
@@ -68,7 +67,6 @@ void CopyPrefixSafe(const wchar_t* src, wchar_t* dst, size_t cap) noexcept {
     size_t out_i = 0u;
     for (size_t i = 0u; src[i] != L'\0' && out_i + 1u < cap; ++i) {
         const wchar_t ch = src[i];
-        // Sanitize filename characters.
         if (ch == L'\\' || ch == L'/' || ch == L':' || ch == L'*' ||
             ch == L'?'  || ch == L'"' || ch == L'<' || ch == L'>' || ch == L'|') {
             dst[out_i++] = L'_';
@@ -271,7 +269,6 @@ DWORD WINAPI CrashDumpWorkerProc(LPVOID) {
 }
 
 LONG WINAPI TopLevelCrashFilter(EXCEPTION_POINTERS* exc_ptrs) {
-    // Single-shot atomic_flag guard: only the first crashing thread triggers dump generation.
     if (!g_dump_triggered.test_and_set(std::memory_order_acq_rel)) {
         g_crash_ctx.crash_tid = GetCurrentThreadId();
         g_crash_ctx.exc_ptrs  = exc_ptrs;
@@ -290,7 +287,7 @@ LONG WINAPI TopLevelCrashFilter(EXCEPTION_POINTERS* exc_ptrs) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-} // namespace
+}
 
 bool InstallCrashDumpHandler(const CrashDumpConfig& cfg) noexcept {
     AcquireSRWLockExclusive(&g_install_lock);
@@ -338,8 +335,7 @@ bool InstallCrashDumpHandler(const CrashDumpConfig& cfg) noexcept {
         return false;
     }
 
-    // Reserve a dedicated 128 KB stack for the standby thread so STATUS_STACK_OVERFLOW on any
-    // worker/game thread still has a pristine stack for dbghelp!MiniDumpWriteDump.
+    // Dedicated 128 KB standby stack ensures STATUS_STACK_OVERFLOW threads still have a clean stack for MiniDumpWriteDump.
     g_worker_thread = CreateThread(nullptr, 128u * 1024u, &CrashDumpWorkerProc, nullptr, 0, nullptr);
     if (!g_worker_thread) {
         CloseHandle(g_crash_event); g_crash_event = nullptr;
@@ -396,4 +392,4 @@ bool IsCrashDumpHandlerInstalled() noexcept {
     return g_installed.load(std::memory_order_acquire);
 }
 
-} // namespace eng::diag
+}
