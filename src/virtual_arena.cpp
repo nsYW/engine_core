@@ -171,12 +171,12 @@ uint8_t* AllocNearRwFallback(uintptr_t anchor_addr,
 
 bool AllocWxDualMapImpl(size_t min_bytes, bool prefer_large_pages, WxDualMap& out, bool strict_wx) noexcept {
     out = {};
-    if (min_bytes == 0) return false;
+    if (min_bytes == 0 || min_bytes > (SIZE_MAX - 65535u)) return false;
     const size_t sz = (min_bytes + 65535u) & ~size_t(65535u);
 
     if (prefer_large_pages && !eng::cpu::IsLowRamMachine() && eng::os::CanUseLargePages()) {
         const size_t lp_min = eng::os::GetLargePageMinBytes();
-        if (lp_min > 0 && (lp_min & (lp_min - 1u)) == 0) {
+        if (lp_min > 0 && (lp_min & (lp_min - 1u)) == 0 && sz <= (SIZE_MAX - (lp_min - 1u))) {
             const size_t lp_sz = (sz + lp_min - 1u) & ~(lp_min - 1u);
             HANDLE hMap = CreateFileMappingW(
                 INVALID_HANDLE_VALUE, nullptr,
@@ -462,11 +462,11 @@ void FreeWxDualMap(WxDualMap& region) noexcept {
 
 bool AllocDataRegion(size_t min_bytes, bool prefer_large_pages, DataRegion& out) noexcept {
     out = {};
-    if (min_bytes == 0) return false;
+    if (min_bytes == 0 || min_bytes > (SIZE_MAX - 4095u)) return false;
 
     if (prefer_large_pages && !eng::cpu::IsLowRamMachine() && eng::os::CanUseLargePages()) {
         const size_t lp_min = eng::os::GetLargePageMinBytes();
-        if (lp_min > 0 && (lp_min & (lp_min - 1u)) == 0) {
+        if (lp_min > 0 && (lp_min & (lp_min - 1u)) == 0 && min_bytes <= (SIZE_MAX - (lp_min - 1u))) {
             const size_t lp_sz = (min_bytes + lp_min - 1u) & ~(lp_min - 1u);
             void* p = VirtualAlloc(nullptr, lp_sz, MEM_COMMIT | MEM_RESERVE | MEM_LARGE_PAGES, PAGE_READWRITE);
             if (p) {

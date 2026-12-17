@@ -35,6 +35,7 @@ struct alignas(128) ProducerRing {
 struct alignas(128) GlobalLogState {
     std::atomic<bool>     initialized{false};
     std::atomic<bool>     thread_started{false};
+    std::atomic<bool>     drain_thread_alive{false};
     std::atomic<bool>     stop_flag{false};
     std::atomic<bool>     terminating{false};
     std::atomic<uint32_t> num_producers{0};
@@ -45,11 +46,12 @@ struct alignas(128) GlobalLogState {
     std::atomic<uint64_t> dropped_lines{0};
     std::atomic<uint64_t> sync_fallbacks{0};
 
-    alignas(128) SRWLOCK  channel_lock = SRWLOCK_INIT;
-    SRWLOCK  drain_lock   = SRWLOCK_INIT;
-    SRWLOCK  recycle_lock = SRWLOCK_INIT;
-    HANDLE   wake_event   = nullptr;
-    HANDLE   drain_thread = nullptr;
+    alignas(128) SRWLOCK  channel_lock   = SRWLOCK_INIT;
+    SRWLOCK  drain_lock     = SRWLOCK_INIT;
+    SRWLOCK  recycle_lock   = SRWLOCK_INIT;
+    SRWLOCK  lifecycle_lock = SRWLOCK_INIT;
+    HANDLE   wake_event     = nullptr;
+    HANDLE   drain_thread   = nullptr;
     Channel  channels[kMaxChannels]{};
 };
 
@@ -407,6 +409,12 @@ void DrainAllRingsLocked() {
 }
 
 DWORD WINAPI DrainThreadProc(LPVOID) {
+    struct AliveGuard {
+        ~AliveGuard() noexcept {
+            g_log.drain_thread_alive.store(false, std::memory_order_release);
+        }
+    } alive_guard;
+
     eng::os::SteerBackgroundThreadToEfficiencyCores();
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 
@@ -441,8 +449,12 @@ void InitAsyncLogger() {
     if (!g_log.initialized.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
         return;
     }
+    AcquireSRWLockExclusive(&g_log.lifecycle_lock);
     g_log.stop_flag.store(false, std::memory_order_release);
-    g_log.wake_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!g_log.wake_event) {
+        g_log.wake_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    }
+    ReleaseSRWLockExclusive(&g_log.lifecycle_lock);
 }
 
 void StartBackgroundDrainThread() {
@@ -450,25 +462,29 @@ void StartBackgroundDrainThread() {
     if (!g_log.initialized.load(std::memory_order_acquire)) {
         InitAsyncLogger();
     }
-    bool expected = false;
-    if (!g_log.thread_started.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+    AcquireSRWLockExclusive(&g_log.lifecycle_lock);
+    if (g_log.terminating.load(std::memory_order_acquire) ||
+        g_log.thread_started.load(std::memory_order_acquire) ||
+        g_log.drain_thread_alive.load(std::memory_order_acquire)) {
+        ReleaseSRWLockExclusive(&g_log.lifecycle_lock);
         return;
     }
-    // Reset stop_flag and recreate wake_event if previously stopped via ShutdownAsyncLogger(false).
     g_log.stop_flag.store(false, std::memory_order_release);
     if (!g_log.wake_event) {
         g_log.wake_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     }
-    // Pin our DLL in memory so a rogue FreeLibrary can never unmap the background drain thread.
     HMODULE hPin = nullptr;
     GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
                        reinterpret_cast<LPCSTR>(&DrainThreadProc), &hPin);
+    g_log.drain_thread_alive.store(true, std::memory_order_release);
     HANDLE h = CreateThread(nullptr, 0, &DrainThreadProc, nullptr, 0, nullptr);
     if (h) {
         g_log.drain_thread = h;
+        g_log.thread_started.store(true, std::memory_order_release);
     } else {
-        g_log.thread_started.store(false, std::memory_order_release);
+        g_log.drain_thread_alive.store(false, std::memory_order_release);
     }
+    ReleaseSRWLockExclusive(&g_log.lifecycle_lock);
 }
 
 uint32_t RegisterChannel(const char* path) {
@@ -609,15 +625,16 @@ void ShutdownAsyncLogger(bool process_terminating) {
         return;
     }
 
-    bool had_thread = false;
+    AcquireSRWLockExclusive(&g_log.lifecycle_lock);
+    g_log.stop_flag.store(true, std::memory_order_release);
     if (g_log.wake_event) {
         SetEvent(g_log.wake_event);
     }
-    // Never WaitForSingleObject(drain_thread) inside DllMain (would deadlock on OS Loader Lock).
     if (g_log.drain_thread) {
-        had_thread = true;
-        CloseHandle(g_log.drain_thread);
+        HANDLE h = g_log.drain_thread;
         g_log.drain_thread = nullptr;
+        WaitForSingleObject(h, 2000u);
+        CloseHandle(h);
     }
     g_log.thread_started.store(false, std::memory_order_release);
 
@@ -632,11 +649,7 @@ void ShutdownAsyncLogger(bool process_terminating) {
         }
     }
     ReleaseSRWLockExclusive(&g_log.drain_lock);
-
-    if (g_log.wake_event && !had_thread) {
-        CloseHandle(g_log.wake_event);
-        g_log.wake_event = nullptr;
-    }
+    ReleaseSRWLockExclusive(&g_log.lifecycle_lock);
 }
 
 LoggerStats GetLoggerStats() {

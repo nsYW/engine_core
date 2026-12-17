@@ -239,9 +239,10 @@ void WriteCrashDumpOnHelperThread() noexcept {
     CloseHandle(hFile);
 
     if (g_log_path[0] != '\0') {
-        char dmp_utf8[kPathCap]{};
+        char dmp_utf8[kPathCap * 3u]{};
         WideCharToMultiByte(CP_UTF8, 0, dmp_path, -1, dmp_utf8, static_cast<int>(sizeof(dmp_utf8)), nullptr, nullptr);
-        char line[kPathCap + 128u]{};
+        dmp_utf8[sizeof(dmp_utf8) - 1u] = '\0';
+        char line[sizeof(dmp_utf8) + 128u]{};
         _snprintf_s(line, sizeof(line), _TRUNCATE,
                     "[crash_dump] exception=0x%08lX tid=%lu minidump=%s (%s)",
                     static_cast<unsigned long>(g_crash_ctx.exc_code),
@@ -375,10 +376,10 @@ void UninstallCrashDumpHandler(bool process_terminating) noexcept {
             CloseHandle(g_worker_thread);
             g_worker_thread = nullptr;
         }
-        if (g_crash_event) { CloseHandle(g_crash_event); g_crash_event = nullptr; }
-        if (g_stop_event)  { CloseHandle(g_stop_event);  g_stop_event  = nullptr; }
-        if (g_done_event)  { CloseHandle(g_done_event);  g_done_event  = nullptr; }
         if (worker_exited) {
+            if (g_crash_event) { CloseHandle(g_crash_event); g_crash_event = nullptr; }
+            if (g_stop_event)  { CloseHandle(g_stop_event);  g_stop_event  = nullptr; }
+            if (g_done_event)  { CloseHandle(g_done_event);  g_done_event  = nullptr; }
             g_pMiniDumpWriteDump.store(nullptr, std::memory_order_release);
             if (g_dbghelp_mod) {
                 FreeLibrary(g_dbghelp_mod);

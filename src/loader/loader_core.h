@@ -31,6 +31,7 @@ inline HMODULE LoadSystemDll(const wchar_t* dll_filename) {
 }
 
 inline bool MatchTargetProcess(const wchar_t* target_exe_name, wchar_t* out_exe_dir, size_t out_cap) {
+    if (!target_exe_name || !out_exe_dir || out_cap == 0) return false;
     wchar_t exe_path[kPathBufLen] = {};
     DWORD n = GetModuleFileNameW(nullptr, exe_path, static_cast<DWORD>(kPathBufLen));
     if (n == 0 || n >= kPathBufLen) return false;

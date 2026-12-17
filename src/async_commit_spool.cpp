@@ -489,6 +489,7 @@ bool AsyncCommitSpool::submit(SaveCommitRequest req) {
             }
             return false;
         }
+        auto* cv_idle = reinterpret_cast<CONDITION_VARIABLE*>(&cv_idle_storage_);
         {
             ScopedSrwExclusive lk(srw);
             if (!accepting_ || terminating_.load(std::memory_order_acquire)) {
@@ -501,10 +502,24 @@ bool AsyncCommitSpool::submit(SaveCommitRequest req) {
                 }
                 return false;
             }
+            if (!req.target_path.empty() && !on_worker) {
+                while (pending_jobs_ > 0u && accepting_ && !terminating_.load(std::memory_order_acquire)) {
+                    SleepConditionVariableSRW(cv_idle, srw, INFINITE, 0u);
+                }
+                if (!accepting_ || terminating_.load(std::memory_order_acquire)) {
+                    lk.unlock();
+                    if (req.on_complete) {
+                        try {
+                            req.on_complete(false, 0u);
+                        } catch (...) {
+                        }
+                    }
+                    return false;
+                }
+            }
             ++active_sync_commits_;
         }
 
-        auto* cv_idle = reinterpret_cast<CONDITION_VARIABLE*>(&cv_idle_storage_);
         struct SyncCommitGuard {
             SRWLOCK*            srw;
             CONDITION_VARIABLE* cv_idle;
@@ -523,10 +538,6 @@ bool AsyncCommitSpool::submit(SaveCommitRequest req) {
                 }
             }
         } sync_guard{srw, cv_idle, &active_sync_commits_, &terminating_};
-
-        if (!req.target_path.empty() && !on_worker) {
-            barrier_flush();
-        }
 
         const CommitOutcome outcome = ExecuteCommit(req);
         if (req.on_complete) {
@@ -630,7 +641,7 @@ bool AsyncCommitSpool::barrier_flush_timeout(uint32_t timeout_ms) noexcept {
     auto* cv_idle = reinterpret_cast<CONDITION_VARIABLE*>(&cv_idle_storage_);
 
     ScopedSrwExclusive lk(srw);
-    if (pending_jobs_ == 0u) {
+    if (pending_jobs_ == 0u && active_sync_commits_ == 0u) {
         return true;
     }
     if (timeout_ms == INFINITE) {
@@ -638,11 +649,12 @@ bool AsyncCommitSpool::barrier_flush_timeout(uint32_t timeout_ms) noexcept {
                !terminating_.load(std::memory_order_acquire)) {
             SleepConditionVariableSRW(cv_idle, srw, INFINITE, 0u);
         }
-        return (pending_jobs_ == 0u);
+        return (pending_jobs_ == 0u && active_sync_commits_ == 0u);
     }
 
     const uint64_t deadline = GetTickCount64() + static_cast<uint64_t>(timeout_ms);
-    while (pending_jobs_ > 0u && !terminating_.load(std::memory_order_acquire)) {
+    while ((pending_jobs_ > 0u || active_sync_commits_ > 0u) &&
+           !terminating_.load(std::memory_order_acquire)) {
         const uint64_t now = GetTickCount64();
         if (now >= deadline) {
             return false;
@@ -651,11 +663,11 @@ bool AsyncCommitSpool::barrier_flush_timeout(uint32_t timeout_ms) noexcept {
         const DWORD wait_ms = (rem > 0xFFFFFFFEULL) ? 0xFFFFFFFEu : static_cast<DWORD>(rem);
         if (!SleepConditionVariableSRW(cv_idle, srw, wait_ms, 0u)) {
             if (GetLastError() == ERROR_TIMEOUT) {
-                return (pending_jobs_ == 0u);
+                return (pending_jobs_ == 0u && active_sync_commits_ == 0u);
             }
         }
     }
-    return (pending_jobs_ == 0u);
+    return (pending_jobs_ == 0u && active_sync_commits_ == 0u);
 }
 
 bool AsyncCommitSpool::RegisterForProcessExitFlush() noexcept {
@@ -865,6 +877,7 @@ void AsyncCommitSpool::shutdown(bool process_terminating) {
         ScopedSrwExclusive lk(srw);
         accepting_ = false;
         WakeAllConditionVariable(cv_space);
+        WakeAllConditionVariable(cv_idle);
 
         while ((pending_jobs_ > 0u || active_sync_commits_ > 0u) &&
                !terminating_.load(std::memory_order_acquire)) {

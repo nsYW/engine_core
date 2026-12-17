@@ -10,6 +10,7 @@
 #include "waitpkg_wait.h"
 
 #include <algorithm>
+#include <limits>
 #include <new>
 
 namespace eng::par {
@@ -659,7 +660,8 @@ DispatchResult DeterministicPool::DispatchImpl(const Job& j_in, uint32_t inline_
     };
 
     const bool run_inline = cfg_.single_thread_mode ||
-                            j_in.count <= static_cast<int32_t>(inline_threshold);
+                            j_in.count <= 0 ||
+                            static_cast<uint32_t>(j_in.count) <= inline_threshold;
     if (!run_inline) {
         EnsureStarted();
     }
@@ -721,7 +723,9 @@ DispatchResult DeterministicPool::Dispatch(int32_t start, int32_t count, void* c
 
 DispatchResult DeterministicPool::DispatchWithThreshold(
     int32_t start, int32_t count, uint32_t inline_threshold, void* ctx, IndexedTaskFn fn) {
-    if (!fn || count <= 0) return DispatchResult::Inline;
+    if (!fn || count <= 0 || start > (std::numeric_limits<int32_t>::max)() - count) {
+        return DispatchResult::Inline;
+    }
     Job j{};
     j.mode    = JobMode::IndexedCallback;
     j.ctx     = ctx;
@@ -733,7 +737,9 @@ DispatchResult DeterministicPool::DispatchWithThreshold(
 }
 
 DispatchResult DeterministicPool::DispatchOrInline(int32_t start, int32_t count, void* ctx, IndexedTaskFn fn) {
-    if (!fn || count <= 0) return DispatchResult::Inline;
+    if (!fn || count <= 0 || start > (std::numeric_limits<int32_t>::max)() - count) {
+        return DispatchResult::Inline;
+    }
     const DispatchResult r = Dispatch(start, count, ctx, fn);
     if (r == DispatchResult::Busy) {
         ScopedWorkerIdxGuard caller_shard(0u);
@@ -749,7 +755,9 @@ DispatchResult DeterministicPool::DispatchOrInline(int32_t start, int32_t count,
 }
 
 DispatchResult DeterministicPool::DispatchMsvcDoCall(int32_t start, int32_t count, void* impl, MsvcDoCallFn do_call) {
-    if (!impl || !do_call || count <= 0) return DispatchResult::Inline;
+    if (!impl || !do_call || count <= 0 || start > (std::numeric_limits<int32_t>::max)() - count) {
+        return DispatchResult::Inline;
+    }
     Job j{};
     j.mode    = JobMode::MsvcDoCall;
     j.ctx     = impl;
