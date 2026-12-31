@@ -14,6 +14,8 @@ namespace {
 constexpr uint32_t kStallMs = 10000u;
 
 std::atomic<uint64_t> g_jobs{0};
+std::atomic<uint64_t> g_suspends{0};
+std::atomic<bool>     g_interrupt_failed{false};
 std::atomic<bool>     g_stop{false};
 
 void PauseUs(uint32_t us) {
@@ -49,9 +51,16 @@ void InterruptCaller(HANDLE caller) {
     while (!g_stop.load(std::memory_order_acquire)) {
         rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
         PauseUs(rng % 200u);
-        if (SuspendThread(caller) == static_cast<DWORD>(-1)) break;
+        if (SuspendThread(caller) == static_cast<DWORD>(-1)) {
+            g_interrupt_failed.store(true, std::memory_order_release);
+            break;
+        }
+        g_suspends.fetch_add(1u, std::memory_order_relaxed);
         PauseUs(50u + (rng >> 8) % 250u);
-        ResumeThread(caller);
+        if (ResumeThread(caller) == static_cast<DWORD>(-1)) {
+            g_interrupt_failed.store(true, std::memory_order_release);
+            break;
+        }
     }
     CloseHandle(caller);
 }
@@ -64,24 +73,38 @@ bool CheckEveryDispatchCompletes(uint32_t run_ms) {
     cfg.spin_window_us   = 5u;
     cfg.inline_threshold = 1u;
     pool.Configure(cfg);
+    pool.EnsureStarted();
+    if (pool.ActiveWorkers() == 0u) {
+        std::printf("[FAIL] DeterministicPool: no worker threads started\n");
+        pool.Shutdown(false, true);
+        return false;
+    }
 
-    uint32_t  rng   = 0x9E3779B9u;
-    uint64_t  wrong = 0u;
+    uint32_t  rng          = 0x9E3779B9u;
+    uint64_t  wrong        = 0u;
+    uint64_t  non_parallel = 0u;
     const ULONGLONG end = GetTickCount64() + run_ms;
     while (GetTickCount64() < end) {
         rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
         const int32_t count = 2 + static_cast<int32_t>(rng % 62u);
         std::atomic<int64_t> sum{0};
-        pool.Dispatch(0, count, &sum, [](void* ctx, int32_t idx, std::atomic<int32_t>*) {
+        const eng::par::DispatchResult res = pool.Dispatch(0, count, &sum, [](void* ctx, int32_t idx, std::atomic<int32_t>*) {
             reinterpret_cast<std::atomic<int64_t>*>(ctx)->fetch_add(idx + 1, std::memory_order_relaxed);
         });
+        if (res != eng::par::DispatchResult::Parallel) ++non_parallel;
         if (sum.load() != static_cast<int64_t>(count) * (count + 1) / 2) ++wrong;
         g_jobs.fetch_add(1u, std::memory_order_release);
 
         PauseUs((rng >> 8) % 16u);
     }
     pool.Shutdown(false, true);
-    return wrong == 0u;
+    if (non_parallel != 0u || wrong != 0u) {
+        std::printf("[FAIL] DeterministicPool: wrong=%llu non_parallel=%llu\n",
+                    static_cast<unsigned long long>(wrong),
+                    static_cast<unsigned long long>(non_parallel));
+        return false;
+    }
+    return g_jobs.load(std::memory_order_acquire) > 0u;
 }
 
 }
@@ -89,14 +112,26 @@ bool CheckEveryDispatchCompletes(uint32_t run_ms) {
 int main(int argc, char** argv) {
     const uint32_t run_ms = (argc > 1) ? static_cast<uint32_t>(std::atoi(argv[1])) * 1000u : 20000u;
 
-    std::thread interrupter(InterruptCaller, OpenThread(THREAD_SUSPEND_RESUME, FALSE, GetCurrentThreadId()));
+    HANDLE caller = OpenThread(THREAD_SUSPEND_RESUME, FALSE, GetCurrentThreadId());
+    if (!caller) {
+        std::printf("[FAIL] DeterministicPool: OpenThread failed (%lu)\n", GetLastError());
+        return 1;
+    }
+
+    std::thread interrupter(InterruptCaller, caller);
     std::thread watchdog(Watchdog);
-    const bool ok = CheckEveryDispatchCompletes(run_ms);
+    const bool dispatch_ok = CheckEveryDispatchCompletes(run_ms);
     g_stop.store(true, std::memory_order_release);
     watchdog.join();
     interrupter.join();
 
-    std::printf("%s DeterministicPool: %llu dispatches completed\n", ok ? "[PASS]" : "[FAIL]",
-                static_cast<unsigned long long>(g_jobs.load()));
+    const uint64_t suspends = g_suspends.load(std::memory_order_acquire);
+    const bool interrupt_ok = !g_interrupt_failed.load(std::memory_order_acquire) && suspends > 0u;
+    const bool ok = dispatch_ok && interrupt_ok;
+
+    std::printf("%s DeterministicPool: %llu dispatches completed (%llu suspends)\n",
+                ok ? "[PASS]" : "[FAIL]",
+                static_cast<unsigned long long>(g_jobs.load()),
+                static_cast<unsigned long long>(suspends));
     return ok ? 0 : 1;
 }
