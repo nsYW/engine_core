@@ -18,25 +18,16 @@ namespace eng::par {
 namespace {
 
 using FnWaitOnAddress       = BOOL(WINAPI*)(volatile VOID* Address, PVOID CompareAddress, SIZE_T AddressSize, DWORD dwMilliseconds);
-using FnWakeByAddressSingle = VOID(WINAPI*)(PVOID Address);
 using FnWakeByAddressAll    = VOID(WINAPI*)(PVOID Address);
 
 FnWaitOnAddress       g_pWaitOnAddress       = nullptr;
-FnWakeByAddressSingle g_pWakeByAddressSingle = nullptr;
 FnWakeByAddressAll    g_pWakeByAddressAll    = nullptr;
 std::atomic<int>      g_synch_probe_state{0};
-
-constexpr uint64_t kPrewaiterInc   = 1ULL;
-constexpr uint64_t kWaiterInc      = 1ULL << 16;
-constexpr uint64_t kEpochShift     = 32ULL;
-constexpr uint64_t kCountMask      = 0xFFFFFFFFULL;
-constexpr uint32_t kNoWaiter       = 0xFFFFFFFFu;
-constexpr uint64_t kEmptyStack     = 0x00000000FFFFFFFFULL;
 
 bool ResolveWaitOnAddressOnce() {
     const int st = g_synch_probe_state.load(std::memory_order_acquire);
     if (st == 2) {
-        return (g_pWaitOnAddress != nullptr && g_pWakeByAddressSingle != nullptr);
+        return (g_pWaitOnAddress != nullptr && g_pWakeByAddressAll != nullptr);
     }
     int exp = 0;
     if (g_synch_probe_state.compare_exchange_strong(exp, 1, std::memory_order_acq_rel)) {
@@ -45,7 +36,6 @@ bool ResolveWaitOnAddressOnce() {
         if (!synch) synch = LoadLibraryW(L"API-MS-Win-Core-Synch-l1-2-0.dll");
         if (synch) {
             g_pWaitOnAddress       = reinterpret_cast<FnWaitOnAddress>(GetProcAddress(synch, "WaitOnAddress"));
-            g_pWakeByAddressSingle = reinterpret_cast<FnWakeByAddressSingle>(GetProcAddress(synch, "WakeByAddressSingle"));
             g_pWakeByAddressAll    = reinterpret_cast<FnWakeByAddressAll>(GetProcAddress(synch, "WakeByAddressAll"));
         }
         g_synch_probe_state.store(2, std::memory_order_release);
@@ -54,7 +44,7 @@ bool ResolveWaitOnAddressOnce() {
             _mm_pause();
         }
     }
-    return (g_pWaitOnAddress != nullptr && g_pWakeByAddressSingle != nullptr);
+    return (g_pWaitOnAddress != nullptr && g_pWakeByAddressAll != nullptr);
 }
 
 inline uint64_t PackRange(uint32_t lo, uint32_t hi) noexcept {
@@ -214,10 +204,6 @@ void DeterministicPool::FreeAuxBuffers() noexcept {
         _aligned_free(range_deques_);
         range_deques_ = nullptr;
     }
-    if (waiters_) {
-        _aligned_free(waiters_);
-        waiters_ = nullptr;
-    }
 }
 
 void DeterministicPool::Configure(const PoolConfig& cfg) {
@@ -235,153 +221,42 @@ uint32_t DeterministicPool::ComputeTargetWorkerCount() const {
     return (rec > kMaxWorkers) ? kMaxWorkers : rec;
 }
 
-uint32_t DeterministicPool::EcPrepareWait() noexcept {
-    const uint64_t prev = state_.ec_state.fetch_add(kPrewaiterInc, std::memory_order_seq_cst);
-    return static_cast<uint32_t>(prev >> kEpochShift);
-}
-
-void DeterministicPool::EcCancelWait() noexcept {
-    state_.ec_state.fetch_sub(kPrewaiterInc, std::memory_order_acq_rel);
-}
-
-void DeterministicPool::EcCommitWait(uint32_t waiter_slot, uint32_t expected_epoch) noexcept {
-    WorkerWaiter& w = waiters_[waiter_slot];
-    w.state.store(1u, std::memory_order_relaxed);
-
-    // Dekker 2PC commit: transition (prewaiter - 1, waiter + 1) iff epoch unchanged.
-    uint64_t cur = state_.ec_state.load(std::memory_order_seq_cst);
-    for (;;) {
-        if (static_cast<uint32_t>(cur >> kEpochShift) != expected_epoch) {
-            state_.ec_state.fetch_sub(kPrewaiterInc, std::memory_order_acq_rel);
-            w.state.store(0u, std::memory_order_relaxed);
-            return;
-        }
-        const uint64_t next = (cur - kPrewaiterInc) + kWaiterInc;
-        if (state_.ec_state.compare_exchange_weak(cur, next,
-                                                  std::memory_order_seq_cst,
-                                                  std::memory_order_seq_cst)) {
-            break;
-        }
+// Dekker pair on (job_gen, parked_cnt), both seq_cst: the caller publishes job_gen before it reads parked_cnt, a worker
+// raises parked_cnt before it reads job_gen. Parked workers wait on job_gen itself, so a wake-up cannot go to a worker
+// that already ran this job while another one still sleeps on the previous generation.
+void DeterministicPool::WakeAllWorkers() {
+    if (state_.parked_cnt.load(std::memory_order_seq_cst) == 0u) {
+        return;
     }
-
-    // Tagged Treiber stack push (32-bit monotonic tag prevents ABA).
-    uint64_t head = state_.waiter_stack.load(std::memory_order_relaxed);
-    for (;;) {
-        const uint32_t head_idx = static_cast<uint32_t>(head);
-        const uint64_t next_tag = ((head >> 32) + 1ULL) << 32;
-        w.next_idx = head_idx;
-        const uint64_t next_head = next_tag | static_cast<uint64_t>(waiter_slot);
-        if (state_.waiter_stack.compare_exchange_weak(head, next_head,
-                                                      std::memory_order_release,
-                                                      std::memory_order_relaxed)) {
-            break;
-        }
-    }
-
     if (use_wait_on_addr_) {
-        while (w.state.load(std::memory_order_acquire) == 1u) {
-            uint32_t expected = 1u;
-            g_pWaitOnAddress(reinterpret_cast<volatile void*>(&w.state),
+        g_pWakeByAddressAll(reinterpret_cast<void*>(&state_.job_gen));
+    } else {
+        // Empty critical section: a worker is either before its job_gen check or already inside the CV wait.
+        auto* srw = reinterpret_cast<SRWLOCK*>(&srw_storage_);
+        AcquireSRWLockExclusive(srw);
+        ReleaseSRWLockExclusive(srw);
+        WakeAllConditionVariable(reinterpret_cast<CONDITION_VARIABLE*>(&cv_storage_));
+    }
+}
+
+void DeterministicPool::ParkWorkerUntilGenChanges(uint32_t last_gen) {
+    state_.parked_cnt.fetch_add(1u, std::memory_order_seq_cst);
+    if (use_wait_on_addr_) {
+        while (state_.job_gen.load(std::memory_order_seq_cst) == last_gen) {
+            uint32_t expected = last_gen;
+            g_pWaitOnAddress(reinterpret_cast<volatile void*>(&state_.job_gen),
                              &expected, sizeof(uint32_t), INFINITE);
         }
     } else {
         auto* srw = reinterpret_cast<SRWLOCK*>(&srw_storage_);
         auto* cv  = reinterpret_cast<CONDITION_VARIABLE*>(&cv_storage_);
         AcquireSRWLockExclusive(srw);
-        while (w.state.load(std::memory_order_acquire) == 1u) {
+        while (state_.job_gen.load(std::memory_order_seq_cst) == last_gen) {
             SleepConditionVariableSRW(cv, srw, INFINITE, 0);
         }
         ReleaseSRWLockExclusive(srw);
     }
-
-    w.state.store(0u, std::memory_order_relaxed);
-}
-
-void DeterministicPool::EcNotify(uint32_t max_wake) noexcept {
-    uint64_t cur = state_.ec_state.load(std::memory_order_seq_cst);
-    if ((cur & kCountMask) == 0ULL) {
-        return;
-    }
-
-    uint32_t to_wake = 0u;
-    for (;;) {
-        const uint32_t pre  = static_cast<uint32_t>(cur & 0xFFFFu);
-        const uint32_t wcnt = static_cast<uint32_t>((cur >> 16) & 0xFFFFu);
-        if (pre == 0u && wcnt == 0u) {
-            return;
-        }
-        to_wake = (max_wake >= wcnt) ? wcnt : max_wake;
-        const uint32_t next_epoch = static_cast<uint32_t>(cur >> kEpochShift) + 1u;
-        const uint64_t next = (static_cast<uint64_t>(next_epoch) << kEpochShift) |
-                              (static_cast<uint64_t>(wcnt - to_wake) << 16) |
-                              static_cast<uint64_t>(pre);
-        if (state_.ec_state.compare_exchange_weak(cur, next,
-                                                  std::memory_order_seq_cst,
-                                                  std::memory_order_seq_cst)) {
-            break;
-        }
-    }
-
-    if (to_wake == 0u) {
-        return;
-    }
-
-    uint32_t popped[kMaxWorkers]{};
-    uint32_t popped_cnt = 0u;
-    uint32_t empty_spins = 0u;
-    while (popped_cnt < to_wake) {
-        uint64_t head = state_.waiter_stack.load(std::memory_order_acquire);
-        const uint32_t head_idx = static_cast<uint32_t>(head);
-        if (head_idx == kNoWaiter || head_idx >= kMaxWorkers) {
-            if (empty_spins < 64u) {
-                ++empty_spins;
-                _mm_pause();
-            } else {
-                SwitchToThread();
-            }
-            continue;
-        }
-        empty_spins = 0u;
-        const uint32_t next_idx = waiters_[head_idx].next_idx;
-        const uint64_t next_head = (((head >> 32) + 1ULL) << 32) | static_cast<uint64_t>(next_idx);
-        if (state_.waiter_stack.compare_exchange_weak(head, next_head,
-                                                      std::memory_order_acq_rel,
-                                                      std::memory_order_acquire)) {
-            popped[popped_cnt++] = head_idx;
-        }
-    }
-
-    if (use_wait_on_addr_) {
-        for (uint32_t i = 0u; i < popped_cnt; ++i) {
-            WorkerWaiter& w = waiters_[popped[i]];
-            w.state.store(2u, std::memory_order_release);
-            g_pWakeByAddressSingle(reinterpret_cast<void*>(&w.state));
-        }
-    } else {
-        auto* srw = reinterpret_cast<SRWLOCK*>(&srw_storage_);
-        auto* cv  = reinterpret_cast<CONDITION_VARIABLE*>(&cv_storage_);
-        AcquireSRWLockExclusive(srw);
-        for (uint32_t i = 0u; i < popped_cnt; ++i) {
-            waiters_[popped[i]].state.store(2u, std::memory_order_release);
-        }
-        ReleaseSRWLockExclusive(srw);
-        WakeAllConditionVariable(cv);
-    }
-}
-
-void DeterministicPool::WakeAllWorkers() {
-    EcNotify(kMaxWorkers);
-}
-
-void DeterministicPool::ParkWorkerUntilGenChanges(uint32_t worker_idx, uint32_t last_gen) {
-    const uint32_t waiter_slot = (worker_idx > 0u && worker_idx <= kMaxWorkers) ? (worker_idx - 1u) : 0u;
-    const uint32_t epoch = EcPrepareWait();
-    if (state_.job_gen.load(std::memory_order_seq_cst) != last_gen ||
-        state_.shutdown_flag.load(std::memory_order_acquire) != 0u) {
-        EcCancelWait();
-        return;
-    }
-    EcCommitWait(waiter_slot, epoch);
+    state_.parked_cnt.fetch_sub(1u, std::memory_order_relaxed);
 }
 
 void DeterministicPool::ExecuteRange(const Job& j, int32_t rel_lo, int32_t rel_hi) {
@@ -534,7 +409,7 @@ void DeterministicPool::WorkerLoop(uint32_t worker_idx) {
                 if (state_.shutdown_flag.load(std::memory_order_acquire) != 0u) {
                     break;
                 }
-                ParkWorkerUntilGenChanges(worker_idx, last_gen);
+                ParkWorkerUntilGenChanges(last_gen);
                 continue;
             }
         }
@@ -585,7 +460,6 @@ void DeterministicPool::EnsureStarted() {
     use_wait_on_addr_ = ResolveWaitOnAddressOnce();
 
     static_assert(sizeof(WorkerRangeSlot) == 64u, "WorkerRangeSlot must be 64B-spaced");
-    static_assert(sizeof(WorkerWaiter) == 64u, "WorkerWaiter must be 64B-spaced");
 
     if (!range_deques_) {
         void* mem = _aligned_malloc(sizeof(WorkerRangeSlot) * (kMaxWorkers + 1u), 64u);
@@ -596,24 +470,14 @@ void DeterministicPool::EnsureStarted() {
             }
         }
     }
-    if (!waiters_) {
-        void* mem = _aligned_malloc(sizeof(WorkerWaiter) * kMaxWorkers, 64u);
-        if (mem) {
-            waiters_ = reinterpret_cast<WorkerWaiter*>(mem);
-            for (uint32_t i = 0u; i < kMaxWorkers; ++i) {
-                new (&waiters_[i]) WorkerWaiter{};
-            }
-        }
-    }
 
     state_.job_gen.store(0u, std::memory_order_relaxed);
     state_.done_cnt.store(0u, std::memory_order_relaxed);
     state_.cancel_flag.store(0, std::memory_order_relaxed);
     state_.shutdown_flag.store(0u, std::memory_order_relaxed);
-    state_.ec_state.store(0ULL, std::memory_order_relaxed);
-    state_.waiter_stack.store(kEmptyStack, std::memory_order_relaxed);
+    state_.parked_cnt.store(0u, std::memory_order_relaxed);
 
-    const uint32_t target_workers = (range_deques_ && waiters_) ? ComputeTargetWorkerCount() : 0u;
+    const uint32_t target_workers = range_deques_ ? ComputeTargetWorkerCount() : 0u;
     if (target_workers > 0u) {
         HMODULE hPin = nullptr;
         GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
@@ -698,7 +562,7 @@ DispatchResult DeterministicPool::DispatchImpl(const Job& j_in, uint32_t inline_
 
         const uint32_t next_gen = state_.job_gen.load(std::memory_order_relaxed) + 1u;
         state_.job_gen.store(next_gen, std::memory_order_seq_cst);
-        EcNotify(W);
+        WakeAllWorkers();
 
         eng::fpu::EnsureDeterministicMxcsr();
         ScopedParallelBarrierGuard barrier_guard(

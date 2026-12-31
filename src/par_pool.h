@@ -66,12 +66,6 @@ private:
         uint8_t               pad[56]{};
     };
 
-    struct WorkerWaiter {
-        std::atomic<uint32_t> state{0u};
-        uint32_t              next_idx{0xFFFFFFFFu};
-        uint8_t               pad[56]{};
-    };
-
     enum class JobMode : uint8_t {
         IndexedCallback = 0,
         MsvcDoCall      = 1
@@ -95,10 +89,7 @@ private:
         alignas(128) std::atomic<uint32_t> done_cnt{0};
         alignas(128) std::atomic<int32_t>  cancel_flag{0};
         alignas(128) std::atomic<uint32_t> shutdown_flag{0};
-        // Dekker 2PC ec_state: bits[0..15]=prewaiter, [16..31]=waiter, [32..63]=epoch.
-        alignas(128) std::atomic<uint64_t> ec_state{0ULL};
-        // Tagged Treiber stack: bits[0..31]=head_idx, [32..63]=aba_tag.
-        alignas(128) std::atomic<uint64_t> waiter_stack{0x00000000FFFFFFFFULL};
+        alignas(128) std::atomic<uint32_t> parked_cnt{0};
         alignas(128) std::atomic<uint32_t> active_owner{0};
     };
 
@@ -106,12 +97,8 @@ private:
     void WorkerLoop(uint32_t worker_idx);
     void RunDynamicSlice(uint32_t shard_idx);
     void ExecuteRange(const Job& j, int32_t rel_lo, int32_t rel_hi);
-    uint32_t EcPrepareWait() noexcept;
-    void EcCancelWait() noexcept;
-    void EcCommitWait(uint32_t waiter_slot, uint32_t expected_epoch) noexcept;
-    void EcNotify(uint32_t max_wake) noexcept;
     void WakeAllWorkers();
-    void ParkWorkerUntilGenChanges(uint32_t worker_idx, uint32_t last_gen);
+    void ParkWorkerUntilGenChanges(uint32_t last_gen);
     void FreeAuxBuffers() noexcept;
     DispatchResult DispatchImpl(const Job& job, uint32_t inline_threshold);
 
@@ -120,7 +107,6 @@ private:
     void*                 worker_handles_[kMaxWorkers]{};
     WorkerStartParam      worker_params_[kMaxWorkers]{};
     WorkerRangeSlot*      range_deques_ = nullptr;
-    WorkerWaiter*         waiters_      = nullptr;
     uint32_t              worker_count_ = 0u;
     std::atomic<uint32_t> init_state_{0u};
     int64_t               qpc_spin_ticks_ = 1;
